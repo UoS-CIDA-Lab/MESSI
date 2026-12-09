@@ -22,10 +22,31 @@ jobs:
           python-version: "3.11"
           cache: pip
       - name: Install and test
+        env:
+          JAX_THREEFRY_PARTITIONABLE: "0"
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest .
+          python -m pip install pytest '.[contest]'
           python -m pytest -q tests
+
+  league:
+    name: League entries
+    runs-on: ubuntu-latest
+    env:
+      JAX_PLATFORMS: cpu
+      JAX_THREEFRY_PARTITIONABLE: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install '.[contest]'
+      - name: Validate every entry
+        run: python submissions/validate.py
 
   import:
     name: Python ${{ matrix.python-version }}

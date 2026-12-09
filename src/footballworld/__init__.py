@@ -4,6 +4,7 @@ from footballworld._version import __version__ as __version__
 from footballworld.batching import batch_rollout
 from footballworld.commands import StepCommand, TransitionResult, execute_step_command
 from footballworld.config import Player, PlayerProfile, PolicySelection, RosterSampling
+from footballworld.contest import load_submission, save_submission
 from footballworld.core import (
     INTENT_SOURCE_COUNT,
     INTENT_SOURCE_ENVIRONMENT_FORCED,
@@ -383,6 +384,7 @@ __all__ = [
     "initialize_manager_boundary_state",
     "initialize_policy_state",
     "intent_availability_hint",
+    "load_submission",
     "make_advance",
     "make_authored_opening_manager_policy",
     "make_event_rollout",
@@ -404,6 +406,7 @@ __all__ = [
     "prepare_opening_match_inputs",
     "refresh_policy_state",
     "render_mp4",
+    "save_submission",
     "schema_versions",
     "unflatten_action",
     "unflatten_action_receipt",
