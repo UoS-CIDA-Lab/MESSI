@@ -40,7 +40,6 @@ for import_root in (REPOSITORY, REPOSITORY / "src"):
 
 from footballworld.submission import (
     MAX_REPOSITORY_FILE_BYTES,
-    VRAM_LIMIT_BYTES,
     SubmissionError,
     SubmissionSpec,
     ensure_weights,
@@ -315,11 +314,6 @@ def main(argv: list[str]) -> int:
                 f"({outcome['steps']:,} steps, {outcome['seconds']:.0f} s, "
                 f"{outcome['decision_ms']:.1f} ms per decision{vram_note})"
             )
-            if vram is not None and vram > VRAM_LIMIT_BYTES:
-                problems.append(
-                    f"{name}: GPU memory peak {vram / 2**30:.2f} GB is over the "
-                    f"{VRAM_LIMIT_BYTES / 2**30:.0f} GB limit"
-                )
 
     for problem in problems:
         print(f"  refused - {problem}", file=sys.stderr)

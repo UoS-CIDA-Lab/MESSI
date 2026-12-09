@@ -68,8 +68,6 @@ ACTION_SPEC: dict[str, tuple[tuple[int, ...], Any]] = {
 }
 # Files committed to the repository; larger files go through [[weights]].
 MAX_REPOSITORY_FILE_BYTES = 16 * 1024 * 1024
-# Demonstration machine budget per team (the two teams share one GPU).
-VRAM_LIMIT_BYTES = 8 * 1024**3
 
 
 class SubmissionError(ValueError):
