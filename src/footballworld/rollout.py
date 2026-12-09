@@ -343,7 +343,35 @@ def refresh_policy_state(
     if policy_state.team_slot_valid.shape != (2, 11):
         raise ValueError("policy team-slot validity must have shape [2, 11]")
 
-    fresh = policy.initialize(env.observe_all_si(rollout), roster)
+    return refresh_rule_state_from_observations(
+        policy,
+        env.observe_all_si(rollout),
+        previous_roster,
+        roster,
+        policy_state,
+    )
+
+
+def refresh_rule_state_from_observations(
+    policy: RuleBasedPolicy,
+    observations,
+    previous_roster: RosterMetadata,
+    roster: RosterMetadata,
+    policy_state: RulePolicyState,
+) -> RulePolicyState:
+    """Apply :func:`refresh_policy_state` to already-built SI observations.
+
+    The rule refresh only needs public observations, never the rollout, so it
+    can be exported as a standalone graph (for example by a contest entry).
+    ``refresh_policy_state`` validates shapes and then delegates here; the
+    result is identical.
+    """
+
+    if not isinstance(policy, RuleBasedPolicy):
+        raise TypeError("policy must be RuleBasedPolicy")
+    if not isinstance(policy_state, RulePolicyState):
+        raise TypeError("policy_state must be RulePolicyState")
+    fresh = policy.initialize(observations, roster)
     changed = (previous_roster.slot_generation != roster.slot_generation) | (
         previous_roster.player_id != roster.player_id
     )
@@ -1293,4 +1321,5 @@ __all__ = [
     "make_management_decision",
     "make_rollout",
     "refresh_policy_state",
+    "refresh_rule_state_from_observations",
 ]

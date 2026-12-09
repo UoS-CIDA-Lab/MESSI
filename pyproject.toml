@@ -40,6 +40,10 @@ footballworld-report = "footballworld.analysis.cli:main"
 footballworld-matrix-report = "footballworld.analysis.multi_cli:main"
 
 [project.optional-dependencies]
+# jax.export serialization for course-league submissions.
+contest = [
+    "flatbuffers>=23",
+]
 render = [
     "imageio>=2.34",
     "imageio-ffmpeg>=0.5",
