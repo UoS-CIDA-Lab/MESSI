@@ -1,0 +1,12 @@
+name = "My team"
+description = "One line about the policy"
+format = 2
+
+# Files over 16 MB: do not commit them.  Upload each one where a plain HTTPS
+# GET downloads the file itself (for example a GitHub Release asset on your
+# fork or a Hugging Face file URL), then list it here:
+#
+# [[weights]]
+# path = "model.pt"
+# url = "https://github.com/<id>/MESSI/releases/download/v1/model.pt"
+# sha256 = "64 lowercase hex digits"

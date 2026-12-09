@@ -1,17 +1,22 @@
-"""Validate league entries, or the ones a pull request touched.
+"""Check league entries (code submissions), and optionally play them.
 
-Check every entry:
+Check the format of every entry (what CI runs; no entry code is executed):
 
     python submissions/validate.py
 
-Check only the entries behind some changed paths:
+Check some entries only (any path inside the entry folder works):
 
-    python submissions/validate.py submissions/<handle>/entry.bin
+    python submissions/validate.py submissions/<handle>
 
-Also play each checked entry against the built-in rule policy for N full
-90-minute matches (sides alternate, seeds 0..N-1):
+Also run each checked entry against the built-in rule policy for N full
+90-minute matches (sides alternate, seeds 0..N-1).  Missing [[weights]] are
+downloaded and every hash is checked first:
 
-    python submissions/validate.py submissions/<handle>/entry.bin --play 2
+    python submissions/validate.py submissions/<handle> --play 1
+
+``--steps 600`` stops each match after 600 decisions (a one-minute smoke
+test); ``--python`` runs the entry with another interpreter, such as the
+entry's own virtual environment.
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -26,101 +32,108 @@ from pathlib import Path
 # FootballWorld pins non-partitionable Threefry; set it before JAX loads.
 os.environ.setdefault("JAX_THREEFRY_PARTITIONABLE", "0")
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - Python 3.10
-    import tomli as tomllib
-
 ROOT = Path(__file__).resolve().parent
 REPOSITORY = ROOT.parent
 for import_root in (REPOSITORY, REPOSITORY / "src"):
     if str(import_root) not in sys.path:
         sys.path.insert(0, str(import_root))
 
-from footballworld.contest import (
-    MAX_SUBMISSION_BYTES,
-    Submission,
+from footballworld.submission import (
+    MAX_REPOSITORY_FILE_BYTES,
+    VRAM_LIMIT_BYTES,
     SubmissionError,
-    load_submission,
+    SubmissionSpec,
+    ensure_weights,
+    read_spec,
 )
 
 TEAM = re.compile(r"^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$")
-MAX_METADATA_BYTES = 16 * 1024
 FULL_MATCH_STEP_LIMIT = 200_000
+MAX_REQUIREMENTS_BYTES = 16 * 1024
 
 
-def _one_line(value: object, field: str, limit: int) -> str | None:
-    if not isinstance(value, str):
-        return f"entry.toml {field} must be a string"
-    stripped = value.strip()
-    if not stripped:
-        return f"entry.toml has an empty {field}"
-    if "\n" in value or "\r" in value:
-        return f"entry.toml {field} must fit on one line"
-    if len(stripped) > limit:
-        return f"entry.toml {field} must be at most {limit} characters"
-    return None
+def _tracked_files(directory: Path) -> list[Path] | None:
+    """Files git tracks in ``directory`` (None outside a git checkout)."""
+
+    try:
+        listed = subprocess.run(
+            ["git", "ls-files", "-z", "--", "."],
+            cwd=directory,
+            capture_output=True,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return [directory / name for name in listed.decode().split("\0") if name]
 
 
-def check(directory: Path) -> tuple[list[str], Submission | None]:
-    """Check one team's entry.  The directory is the team (a GitHub handle),
-    so a second submission edits the same path and replaces the first."""
+def check(directory: Path) -> tuple[list[str], SubmissionSpec | None]:
+    """Check one team's folder.  The folder is the team (a GitHub handle), so
+    a later submission edits the same path and replaces the earlier one."""
 
     name = directory.name
     if directory.is_symlink():
-        return [f"{name}: team directory must not be a symbolic link"], None
-    blob = directory / "entry.bin"
-    meta = directory / "entry.toml"
-    problems = [f"{name}: no {path.name}" for path in (blob, meta) if not path.exists()]
-    if problems:
-        return problems, None
-    if blob.is_symlink() or meta.is_symlink():
-        return [f"{name}: entry files must not be symbolic links"], None
-    if not blob.is_file() or not meta.is_file():
-        return [f"{name}: entry files must be regular files"], None
-    if blob.stat().st_size > MAX_SUBMISSION_BYTES:
-        problems.append(f"{name}: entry.bin is over {MAX_SUBMISSION_BYTES:,} bytes")
-    if meta.stat().st_size > MAX_METADATA_BYTES:
-        problems.append(f"{name}: entry.toml is over {MAX_METADATA_BYTES:,} bytes")
+        return [f"{name}: the team folder must not be a symbolic link"], None
     if not TEAM.match(name):
-        problems.append(
-            f"{name}: a team directory is a 1-39 character lowercase GitHub"
-            " handle with only alphanumerics and single internal hyphens"
-        )
-    if problems:
-        return problems, None
-
+        return [
+            (
+                f"{name}: a team folder is a 1-39 character lowercase GitHub"
+                " handle with only alphanumerics and single internal hyphens"
+            )
+        ], None
     try:
-        declared = tomllib.loads(meta.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
-        return [f"{name}: entry.toml is not readable: {error}"], None
-    for field, limit, default in (
-        ("description", 200, None),
-        ("name", 64, name),
-    ):
-        problem = _one_line(declared.get(field, default), field, limit)
-        if problem:
-            problems.append(f"{name}: {problem}")
-    if declared.get("format", 1) != 1:
-        problems.append(f"{name}: entry.toml format must be 1")
-    if problems:
-        return problems, None
-
-    try:
-        entry = load_submission(blob.read_bytes(), name)
+        spec = read_spec(directory)
     except SubmissionError as error:
         return [f"{name}: {error}"], None
-    print(
-        f"  {name}: {entry.size_bytes:,} bytes, "
-        f"{entry.flops_per_decision:,.0f} flops and "
-        f"{entry.decision_memory_bytes:,} bytes of working memory per decision, "
-        f"{entry.state_bytes:,} bytes of state"
+
+    problems = []
+    policy = directory / "policy.py"
+    if not policy.is_file() or policy.is_symlink():
+        problems.append(f"{name}: policy.py is missing")
+    requirements = directory / "requirements.txt"
+    if requirements.exists() and requirements.stat().st_size > MAX_REQUIREMENTS_BYTES:
+        problems.append(f"{name}: requirements.txt is too large")
+
+    tracked = _tracked_files(directory)
+    weights = {(directory / weight.path).resolve() for weight in spec.weights}
+    candidates = (
+        tracked
+        if tracked is not None
+        else [p for p in directory.rglob("*") if p.is_file()]
     )
-    return [], entry
+    for path in candidates:
+        relative = path.relative_to(directory)
+        if path.is_symlink():
+            problems.append(f"{name}: {relative} must not be a symbolic link")
+            continue
+        if tracked is not None and path.resolve() in weights:
+            problems.append(
+                f"{name}: {relative} is listed in [[weights]]; do not commit it"
+            )
+            continue
+        if path.is_file() and path.stat().st_size > MAX_REPOSITORY_FILE_BYTES:
+            if tracked is None and path.resolve() in weights:
+                continue
+            problems.append(
+                f"{name}: {relative} is over {MAX_REPOSITORY_FILE_BYTES // 2**20} MB;"
+                " upload it elsewhere and list it in [[weights]]"
+            )
+    if problems:
+        return problems, None
+    weights_note = f", {len(spec.weights)} linked file(s)" if spec.weights else ""
+    print(f"  {name}: format ok ({spec.name}{weights_note})")
+    return [], spec
 
 
-def play_against_rule(entry: Submission, seed: int, entry_team: int) -> dict:
-    """One full match of ``entry`` against the rule policy (rule manager)."""
+def play_against_rule(
+    spec: SubmissionSpec,
+    seed: int,
+    entry_team: int,
+    *,
+    python: str | None,
+    max_steps: int,
+) -> dict:
+    """One match of the entry against the rule policy (rule manager)."""
 
     import jax
     import numpy as np
@@ -142,6 +155,7 @@ def play_against_rule(entry: Submission, seed: int, entry_team: int) -> dict:
         make_rule_based_manager,
         make_rule_based_policy,
     )
+    from footballworld.submission import HostTeamPolicy, ProcessPolicy
 
     env = FootballWorld()
     key = jax.random.key(seed)
@@ -168,65 +182,87 @@ def play_against_rule(entry: Submission, seed: int, entry_team: int) -> dict:
         inputs.observation, key, opening.initialize(inputs.observation)
     ).decision
     match = create_opening_match(env, inputs.observation, decision)
-    rule = make_rule_based_policy(env, RulePolicyConfig(team_tactical_plans=plans))
-    teams = [rule, rule]
-    teams[entry_team] = entry.policy
-    policy = TeamSplitPolicy(*teams)
-    runner = make_managed_runner(
-        env,
-        player_policy=policy,
-        manager_policy=make_rule_based_manager(
-            env, RuleManagerConfig(team_tactical_plans=plans)
-        ),
-        chunk_steps=256,
-    )
-    rollout = match.reset.rollout
-    roster = env.roster_metadata_si(rollout, match.management.state)
-    state = runner.initialize(
-        rollout,
-        match.reset.setup,
-        match.management.squad,
-        match.management.state,
-        roster,
-        initialize_policy_state(env, policy, rollout, roster),
-    )
-    started = time.perf_counter()
-    result = runner.run(state, match.management.squad, key, FULL_MATCH_STEP_LIMIT)
-    score = np.asarray(jax.device_get(result.state.rollout.state.score)).tolist()
+
+    client = ProcessPolicy(spec.directory, python=python)
+    entry = HostTeamPolicy(client, entry_team)
+    try:
+        rule = make_rule_based_policy(env, RulePolicyConfig(team_tactical_plans=plans))
+        teams = [rule, rule]
+        teams[entry_team] = entry
+        policy = TeamSplitPolicy(*teams)
+        runner = make_managed_runner(
+            env,
+            player_policy=policy,
+            manager_policy=make_rule_based_manager(
+                env, RuleManagerConfig(team_tactical_plans=plans)
+            ),
+            chunk_steps=256,
+        )
+        rollout = match.reset.rollout
+        roster = env.roster_metadata_si(rollout, match.management.state)
+        started = time.perf_counter()
+        try:
+            state = runner.initialize(
+                rollout,
+                match.reset.setup,
+                match.management.squad,
+                match.management.state,
+                roster,
+                initialize_policy_state(env, policy, rollout, roster),
+            )
+            result = runner.run(state, match.management.squad, key, max_steps)
+        except Exception:
+            if entry.error is not None:
+                raise entry.error from None
+            raise
+        score = np.asarray(jax.device_get(result.state.rollout.state.score)).tolist()
+    finally:
+        report = client.close()
     return {
         "seed": seed,
         "entry_team": entry_team,
-        "score": score,
         "entry_goals": score[entry_team],
         "rule_goals": score[1 - entry_team],
         "steps": result.steps_executed,
         "seconds": time.perf_counter() - started,
+        "decision_ms": client.timer.mean_ms,
+        "vram_peak_bytes": report.get("vram_peak_bytes"),
     }
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("paths", nargs="*", help="changed repository paths")
+    parser.add_argument("paths", nargs="*", help="entry folders or changed paths")
     parser.add_argument(
         "--play",
         type=int,
         default=0,
         metavar="N",
-        help="play N full matches per entry against the rule policy",
+        help="play N matches per entry against the rule policy",
+    )
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=FULL_MATCH_STEP_LIMIT,
+        metavar="N",
+        help="stop each match after N decisions (default: the full match)",
+    )
+    parser.add_argument(
+        "--python", default=None, help="interpreter that runs the entry's code"
     )
     args = parser.parse_args(argv)
-    if args.play < 0:
-        parser.error("--play must be non-negative")
+    if args.play < 0 or args.steps < 1:
+        parser.error("--play must be non-negative and --steps positive")
 
     everything = sorted(
-        path for path in ROOT.iterdir() if path.is_dir() and path.name != "__pycache__"
+        path
+        for path in ROOT.iterdir()
+        if path.is_dir() and not path.name.startswith((".", "_"))
     )
     if args.paths:
         touched = set()
         for item in args.paths:
-            path = (
-                Path(item).resolve() if Path(item).is_absolute() else REPOSITORY / item
-            )
+            path = Path(item) if Path(item).is_absolute() else Path.cwd() / item
             try:
                 parts = path.resolve().relative_to(ROOT).parts
             except ValueError:
@@ -243,24 +279,50 @@ def main(argv: list[str]) -> int:
     plural = "y" if len(directories) == 1 else "ies"
     print(f"checking {len(directories)} entr{plural}")
     problems: list[str] = []
-    accepted: list[Submission] = []
+    accepted: list[SubmissionSpec] = []
     for directory in directories:
-        found, entry = check(directory)
+        found, spec = check(directory)
         problems += found
-        if entry is not None:
-            accepted.append(entry)
+        if spec is not None:
+            accepted.append(spec)
+
+    for spec in accepted if args.play else ():
+        name = spec.directory.name
+        try:
+            ensure_weights(spec)
+        except (SubmissionError, OSError) as error:
+            problems.append(f"{name}: {error}")
+            continue
+        for game in range(args.play):
+            try:
+                outcome = play_against_rule(
+                    spec,
+                    seed=game,
+                    entry_team=game % 2,
+                    python=args.python,
+                    max_steps=args.steps,
+                )
+            except SubmissionError as error:
+                problems.append(str(error))
+                break
+            vram = outcome["vram_peak_bytes"]
+            vram_note = (
+                "" if vram is None else f", GPU memory peak {vram / 2**30:.2f} GB"
+            )
+            print(
+                f"  {name} as team {outcome['entry_team']} vs rule policy, seed "
+                f"{outcome['seed']}: {outcome['entry_goals']}-{outcome['rule_goals']} "
+                f"({outcome['steps']:,} steps, {outcome['seconds']:.0f} s, "
+                f"{outcome['decision_ms']:.1f} ms per decision{vram_note})"
+            )
+            if vram is not None and vram > VRAM_LIMIT_BYTES:
+                problems.append(
+                    f"{name}: GPU memory peak {vram / 2**30:.2f} GB is over the "
+                    f"{VRAM_LIMIT_BYTES / 2**30:.0f} GB limit"
+                )
+
     for problem in problems:
         print(f"  refused - {problem}", file=sys.stderr)
-
-    for entry in accepted:
-        for game in range(args.play):
-            outcome = play_against_rule(entry, seed=game, entry_team=game % 2)
-            print(
-                f"  {entry.name} as team {outcome['entry_team']} vs rule policy, "
-                f"seed {outcome['seed']}: {outcome['entry_goals']}-"
-                f"{outcome['rule_goals']} ({outcome['steps']:,} steps, "
-                f"{outcome['seconds']:.0f} s)"
-            )
     return 1 if problems else 0
 
 
