@@ -12,15 +12,97 @@
 4. `UoS-CIDA-Lab/MESSI`를 Fork해서 그 폴더만 커밋하고, **`hw` 브랜치**로 Pull Request를 올립니다.
 5. CI의 `League entries` 작업이 통과해야 합니다. 다시 제출하려면 같은 폴더의 파일을 덮어써서 PR을 올립니다.
 
-## 설치
+명령어까지 포함한 자세한 절차는 아래 "단계별 제출 방법"을 따라 하세요.
+
+## 단계별 제출 방법
+
+아래에서 `<id>`는 본인의 GitHub 아이디(소문자)입니다. 예: `hong-gildong`
+
+### 1단계. 저장소 Fork
+
+1. https://github.com/UoS-CIDA-Lab/MESSI 에서 오른쪽 위 **Fork**를 누릅니다.
+2. **"Copy the `newenv` branch only" 체크를 반드시 해제**합니다.
+   저장소의 기본 브랜치가 `newenv`라서, 체크된 채로 두면 `hw` 브랜치가 복사되지 않습니다.
+3. **Create fork**를 누릅니다.
+
+### 2단계. 내려받기와 설치 (Python 3.10 이상)
 
 ```bash
-git clone https://github.com/<본인 계정>/MESSI.git
+git clone https://github.com/<id>/MESSI.git
 cd MESSI
 git checkout hw
+git remote add upstream https://github.com/UoS-CIDA-Lab/MESSI.git
+git pull upstream hw                  # 최신 hw 반영 (이미 Fork한 사람도 실행)
+
+python -m venv .venv
+source .venv/bin/activate             # Windows: .venv\Scripts\activate
 pip install -e '.[contest]'
-export JAX_THREEFRY_PARTITIONABLE=0   # 없으면 FootballWorld가 바로 오류를 냅니다
+export JAX_THREEFRY_PARTITIONABLE=0   # Windows PowerShell: $env:JAX_THREEFRY_PARTITIONABLE="0"
 ```
+
+`JAX_THREEFRY_PARTITIONABLE=0`이 없으면 FootballWorld가 바로 오류를 냅니다. 새 터미널을 열 때마다 설정하세요.
+
+### 3단계. 정책 저장
+
+[`examples/league_submission.py`](../examples/league_submission.py)가 템플릿입니다.
+- `MyTeamPolicy`를 학습한 정책으로 바꾸고, 학습한 가중치를 불러오도록 고칩니다.
+- 그다음 아래처럼 실행합니다.
+
+```bash
+python examples/league_submission.py <id> --name "팀 이름" --description "한 줄 설명"
+```
+
+- 실행하면 `submissions/<id>/entry.bin`과 `entry.toml`이 생깁니다.
+- 절차만 먼저 시험해 보려면 `--rule`을 붙입니다. 내장 규칙 정책이 저장됩니다.
+- 직접 저장하려면 `footballworld.save_submission(정책, "submissions/<id>", name=..., description=...)`을 부릅니다.
+- 저장 전에 아래 "제한"의 검사를 모두 하므로, 실패하면 이유가 출력되고 파일은 만들어지지 않습니다.
+
+### 4단계. 로컬 검사와 시험 경기
+
+```bash
+python submissions/validate.py submissions/<id>/entry.bin --play 1
+```
+
+- CI와 같은 검사를 한 뒤, 내장 규칙 정책과 90분 경기를 한 판 치르고 스코어를 출력합니다.
+- 노트북 CPU에서 2~3분 걸립니다.
+- `--play 2`로 하면 진영을 바꿔 두 판을 치릅니다.
+
+### 5단계. 커밋과 push
+
+**자기 폴더만** 커밋합니다.
+
+```bash
+git checkout -b submit-<id>
+git add submissions/<id>
+git commit -m "Submit <id>"
+git push origin submit-<id>
+```
+
+### 6단계. Pull Request
+
+1. GitHub의 본인 Fork 페이지에서 **Compare & pull request**를 누릅니다.
+2. 비교 대상을 다음과 같이 맞춥니다.
+   - **base repository: `UoS-CIDA-Lab/MESSI`, base: `hw`**
+   - head repository: `<id>/MESSI`, compare: `submit-<id>`
+3. 제목은 `Submit <id>` 정도로 쓰고 PR을 만듭니다.
+
+GitHub CLI를 쓴다면 다음 명령으로도 됩니다.
+
+```bash
+gh pr create --repo UoS-CIDA-Lab/MESSI --base hw --title "Submit <id>" --body "MESSI league entry"
+```
+
+### 7단계. CI 확인
+
+- PR 아래의 **League entries** 검사가 통과(초록색)해야 합니다. 실패하면 로그에 거부 이유가 나옵니다.
+- 통과한 PR은 조교가 병합합니다.
+
+### 다시 제출하기
+
+- 같은 `submissions/<id>/` 파일을 새로 저장해서 덮어씁니다.
+- PR이 아직 열려 있으면 같은 브랜치에 commit·push만 하면 PR에 반영됩니다.
+- 이미 병합되었으면 `git pull upstream hw` 후 4~6단계를 반복합니다.
+- 마감 시점에 `hw`에 병합되어 있는 파일이 최종 제출물입니다.
 
 ## 정책 규약
 
