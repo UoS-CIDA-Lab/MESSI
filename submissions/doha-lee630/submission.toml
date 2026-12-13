@@ -1,0 +1,3 @@
+name = "Doha positional 4-3-3"
+description = "Learned player decisions for transitions, possession and off-ball movement. Follows the league manager's substitutions and tactics."
+format = 2
