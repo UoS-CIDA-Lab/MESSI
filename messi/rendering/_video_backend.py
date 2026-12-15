@@ -1,4 +1,4 @@
-"""JAX import 없이 실행하는 NumPy·Agg MP4 화면 생성과 encoder worker."""
+"""NumPy/Agg MP4 frame generation and encoder worker that run without importing JAX."""
 
 from __future__ import annotations
 
@@ -21,14 +21,14 @@ _INTENT_COLORS = np.asarray(
 
 
 def _poisson_wdl_probabilities(score, rates) -> np.ndarray:
-    """현재 점수와 양팀의 남은 Poisson 득점률에서 HOME/DRAW/AWAY 확률을 구한다."""
+    """Compute HOME/DRAW/AWAY probabilities from the current score and both teams' remaining Poisson scoring rates."""
 
     score = np.asarray(score, dtype=np.int64)
     rates = np.asarray(rates, dtype=np.float64)
     if score.shape != (2,) or rates.shape != (2,):
-        raise ValueError("Poisson 승률 입력은 score와 rates 각각 (2,)여야 한다")
+        raise ValueError("Poisson win-probability inputs score and rates must each be (2,)")
     if np.any(score < 0) or not np.all(np.isfinite(rates)) or np.any(rates < 0.0):
-        raise ValueError("Poisson 승률 입력 점수·득점률은 유효한 비음수여야 한다")
+        raise ValueError("Poisson win-probability input scores and scoring rates must be valid non-negative values")
     maximum_goals = 20
     values = np.arange(maximum_goals + 1, dtype=np.float64)
     distributions = []
@@ -53,13 +53,13 @@ def _poisson_wdl_probabilities(score, rates) -> np.ndarray:
 
 
 def _remaining_goal_rates(rate_curve, minute: float) -> np.ndarray:
-    """5분 간격 fitted curve를 현재 경기 분으로 선형 보간한다."""
+    """Linearly interpolate a fitted curve sampled every 5 minutes at the current match minute."""
 
     curve = np.asarray(rate_curve, dtype=np.float64)
     if curve.ndim != 2 or curve.shape[1] != 3 or curve.shape[0] < 2:
-        raise ValueError("Poisson rate curve는 (minute, HOME, AWAY) [K,3]이어야 한다")
+        raise ValueError("Poisson rate curve must be (minute, HOME, AWAY) [K,3]")
     if not np.all(np.isfinite(curve)) or np.any(curve[:, 1:] < 0.0):
-        raise ValueError("Poisson rate curve는 finite nonnegative 값이어야 한다")
+        raise ValueError("Poisson rate curve must have finite non-negative values")
     return np.asarray(
         [np.interp(minute, curve[:, 0], curve[:, team]) for team in (1, 2)],
         dtype=np.float64,
@@ -68,7 +68,7 @@ def _remaining_goal_rates(rate_curve, minute: float) -> np.ndarray:
 
 @dataclass(frozen=True, slots=True)
 class RenderStyle:
-    """MP4 presentation과 encoder의 static 설정."""
+    """Static settings of the MP4 presentation and encoder."""
 
     width_px: int = 1920
     height_px: int = 1080
@@ -84,6 +84,8 @@ class RenderStyle:
     goal_hold_seconds: float = 2.0
     ball_trail_seconds: float = 0.8
     player_trail_seconds: float = 0.5
+    # Two bars above each player: long-term stamina (upper) and short-term (lower).
+    stamina_bars: bool = True
 
     def __post_init__(self) -> None:
         for name, value, minimum in (
@@ -93,9 +95,9 @@ class RenderStyle:
             ("encoder_threads", self.encoder_threads, 1),
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-                raise ValueError(f"{name}은 {minimum} 이상의 정수여야 한다")
+                raise ValueError(f"{name} must be an integer of at least {minimum}.")
         if self.width_px % 2 or self.height_px % 2:
-            raise ValueError("H.264 yuv420p 출력 크기는 짝수여야 한다")
+            raise ValueError("H.264 yuv420p output dimensions must be even")
         if not all(
             math.isfinite(float(value)) and value > 0
             for value in (
@@ -105,18 +107,20 @@ class RenderStyle:
                 self.goal_hold_seconds,
             )
         ):
-            raise ValueError("renderer 실수 설정은 finite positive여야 한다")
+            raise ValueError("renderer float settings must be finite and positive")
         if not all(
             math.isfinite(float(value)) and value >= 0.0
             for value in (self.ball_trail_seconds, self.player_trail_seconds)
         ):
-            raise ValueError("trail duration은 finite nonnegative여야 한다")
+            raise ValueError("trail duration must be finite and non-negative")
         if not 0 < self.camera_elevation_degrees < 90:
-            raise ValueError("camera elevation은 (0, 90) 범위여야 한다")
+            raise ValueError("camera elevation must be in (0, 90)")
         if not -90 <= self.camera_azimuth_degrees <= 90:
-            raise ValueError("camera azimuth는 [-90, 90] 범위여야 한다")
+            raise ValueError("camera azimuth must be in [-90, 90]")
         if not 0 <= self.crf <= 51:
-            raise ValueError("crf는 [0, 51] 범위여야 한다")
+            raise ValueError("crf must be in [0, 51]")
+        if not isinstance(self.stamina_bars, bool):
+            raise TypeError("stamina_bars must be a bool")
 
     @property
     def figsize(self) -> tuple[float, float]:
@@ -166,16 +170,16 @@ def _ground(points: np.ndarray) -> np.ndarray:
 def _validated_field_half_extent(field_half_extent) -> tuple[float, float]:
     extent = np.asarray(field_half_extent, dtype=np.float64)
     if extent.shape != (2,) or not np.all(np.isfinite(extent)):
-        raise ValueError("field_half_extent는 유한한 (2,) 값이어야 한다")
+        raise ValueError("field_half_extent must be finite with shape (2,)")
     if np.any(extent <= 0.0):
-        raise ValueError("field_half_extent는 양수여야 한다")
+        raise ValueError("field_half_extent must be positive")
     return float(extent[0]), float(extent[1])
 
 
 def _pitch_geometry(
     field_half_extent=(52.5, 34.0),
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
-    """Pitch polygon, marking과 regulation goal/net segment를 만든다."""
+    """Build the pitch polygon, markings and regulation goal/net segments."""
 
     hx, hy = _validated_field_half_extent(field_half_extent)
     stripe_width = 2.0 * hx / 12.0
@@ -333,7 +337,7 @@ def _intent_ring_segments(
 
 
 def _install_text_bitmap_cache(renderer) -> bool:
-    """문자별 Agg bitmap을 그대로 재생하는 artist별 한 항목 cache."""
+    """Single-entry-per-artist cache that replays per-character Agg bitmaps as is."""
 
     if not hasattr(renderer, "_draw_text_glyphs_and_boxes"):
         return False
@@ -384,11 +388,10 @@ def _install_text_bitmap_cache(renderer) -> bool:
 
 
 def _number_sprites(style: RenderStyle, player_id: np.ndarray):
-    """선수 번호를 한 번만 rasterize해 RGBA sprite로 만든다.
+    """Rasterize player numbers once into RGBA sprites.
 
-    matplotlib text는 frame마다 font shaping을 다시 해서 22개 라벨이 draw 시간의
-    59%를 차지했다(장당 20.8 ms 중 12.3 ms). Sprite를 미리 만들고 frame에서는
-    numpy alpha compositing만 하면 그 비용이 사라진다.
+    matplotlib text redoes font shaping every frame, which dominates draw time. Prebuilt sprites
+    need only numpy alpha compositing per frame.
     """
 
     import matplotlib
@@ -437,7 +440,7 @@ def _number_sprites(style: RenderStyle, player_id: np.ndarray):
 def _composite_sprite(
     frame: np.ndarray, sprite: np.ndarray, x: float, y: float
 ) -> None:
-    """Sprite를 frame RGBA에 중심 정렬로 alpha compositing한다."""
+    """Alpha-composite a sprite into the RGBA frame, centred."""
 
     height, width = sprite.shape[:2]
     top = round(float(y)) - height // 2
@@ -483,7 +486,7 @@ class _ReplayRenderer:
 
         self.style = style
         if not isinstance(mode, str) or mode not in ("analysis", "rollout"):
-            raise ValueError("render mode는 'analysis' 또는 'rollout'이어야 한다")
+            raise ValueError("render mode must be 'analysis' or 'rollout'")
         self.mode = mode
         self.camera = _PerspectiveCamera(style)
         self.contact_physics = contact_physics
@@ -521,8 +524,8 @@ class _ReplayRenderer:
                     zorder=3,
                 )
             )
-            # FootballWorld와 같은 regulation-surface framing이다. `equal`이 없으면
-            # Figure 종횡비가 perspective y축을 늘려 실제보다 고각으로 보인다.
+            # Regulation-surface framing. Without `equal` the figure
+            # aspect ratio stretches the perspective y axis and the view looks steeper than it is.
             margin = 3.0
             half_length, half_width = self.field_half_extent
             bounds = self.camera.project(
@@ -588,7 +591,7 @@ class _ReplayRenderer:
             self.player_id = np.asarray(player_id, dtype=np.int32)
             if self.player_id.shape != (player_count,):
                 raise ValueError(
-                    "rendering player_id shape은 (player,)여야 한다: "
+                    "rendering player_id shape must be (player,): "
                     f"{self.player_id.shape}"
                 )
             self.sprites = _number_sprites(style, self.player_id)
@@ -636,6 +639,16 @@ class _ReplayRenderer:
             self.ball_trail = LineCollection([], linewidths=2.8, zorder=7.5)
             self.ax.add_collection(self.player_trails)
             self.ax.add_collection(self.ball_trail)
+            self.stamina_bars = LineCollection(
+                [], linewidths=2.4, zorder=7.6, capstyle="butt"
+            )
+            self.ax.add_collection(self.stamina_bars)
+            if style.stamina_bars:
+                self.fig.text(
+                    0.012, 0.018,
+                    "STAMINA  upper: long-term (green to red)   lower: short-term (blue)",
+                    color="#e8eef2", fontsize=7.5, alpha=0.85, zorder=40,
+                )
             self.minimap_ax = self.fig.add_axes((0.83, 0.775, 0.15, 0.18))
             self.minimap_ax.set_facecolor("#164b2a")
             hx, hy = self.field_half_extent
@@ -1046,18 +1059,21 @@ class _ReplayRenderer:
                 visible=False,
                 zorder=40,
             )
-            # Intent ring 색을 경기장 하단에 설명한다. Static이므로 배경에 포함된다.
+            # Keep the intent legend below the pitch, inside its background strip.
             legend = (
                 ("CONTROL", _INTENT_COLORS[1]),
                 ("PASS", _INTENT_COLORS[2]),
                 ("SHOOT", _INTENT_COLORS[3]),
                 ("CHALLENGE", _INTENT_COLORS[4]),
             )
+            legend_bottom = 0.020
+            legend_height = 0.052
+            legend_y = legend_bottom + legend_height / 2
             self.ax.add_patch(
                 Rectangle(
-                    (0.014, 0.020),
+                    (0.014, legend_bottom),
                     0.360,
-                    0.052,
+                    legend_height,
                     transform=self.fig.transFigure,
                     color="#071019",
                     alpha=0.90,
@@ -1069,7 +1085,7 @@ class _ReplayRenderer:
                 x = 0.034 + index * 0.088
                 self.ax.scatter(
                     (x,),
-                    (0.305,),
+                    (legend_y,),
                     s=52.0,
                     transform=self.fig.transFigure,
                     facecolors="none",
@@ -1080,7 +1096,7 @@ class _ReplayRenderer:
                 )
                 self.ax.text(
                     x + 0.013,
-                    0.305,
+                    legend_y,
                     label,
                     transform=self.fig.transFigure,
                     ha="left",
@@ -1091,10 +1107,9 @@ class _ReplayRenderer:
                     zorder=31,
                 )
 
-            # Static pitch를 한 번만 rasterize하고 매 frame은 동적 artist만 다시
-            # 그린다. 기존 구현은 frame마다 canvas.draw()로 전체를 다시 그려
-            # 1080p 108,000 frame에서 인코딩이 rollout보다 10배 오래 걸렸다.
-            # 선수 번호는 matplotlib text가 아니라 sprite compositing으로 그린다.
+            # Rasterize the static pitch once and redraw only the dynamic artists each frame,
+            # instead of a full canvas.draw() per frame. Player numbers are drawn by sprite
+            # compositing rather than matplotlib text.
             for label in self.labels:
                 label.set_visible(False)
             self._dynamic = (
@@ -1107,6 +1122,7 @@ class _ReplayRenderer:
                 self.player_body,
                 self.player_heads,
                 self.players,
+                self.stamina_bars,
                 self.ball_shadow,
                 self.ball,
                 self.ball_shading,
@@ -1116,6 +1132,10 @@ class _ReplayRenderer:
                 self.goal,
             )
             for artist in self._dynamic:
+                artist.set_animated(True)
+            # Leader/stamina text changes during the match: keep it out of the
+            # static background so each update starts from a clean panel.
+            for artist in self.metric_dynamic_artists:
                 artist.set_animated(True)
             if self.metric_history:
                 self._update_metric_snapshot(self.metric_history[0])
@@ -1132,7 +1152,10 @@ class _ReplayRenderer:
                     if analysis_ax is not None:
                         analysis_ax.set_visible(False)
                 self.fig.canvas.draw()
-            self._background = self.fig.canvas.copy_from_bbox(self.fig.bbox)
+            self._static_background = self.fig.canvas.copy_from_bbox(self.fig.bbox)
+            self._background = self._static_background
+            if self.metric_history:
+                self._draw_metric_text()
             _install_text_bitmap_cache(self.fig.canvas.get_renderer())
             self._roster_key = None
             self._intent_key = None
@@ -1141,6 +1164,53 @@ class _ReplayRenderer:
             with suppress(BaseException):
                 plt.close(self.fig)
             raise
+
+    def _draw_stamina_bars(self, position, active, head_scale, stamina_long, stamina_short):
+        """Long-term (upper) and short-term (lower) stamina bars above each head."""
+
+        self._stamina_bar_points = None
+        if not self.style.stamina_bars or stamina_long is None or stamina_short is None:
+            self.stamina_bars.set_segments([])
+            return
+        players = np.flatnonzero(active)
+        if players.size == 0:
+            self.stamina_bars.set_segments([])
+            return
+        # Bar end points per player, so number labels are placed clear of the bars.
+        bar_points = np.full((position.shape[0], 4, 2), np.nan)
+        right = self.camera.rotation[0]
+        half = 0.75
+        levels = np.clip(
+            np.stack((np.asarray(stamina_long)[players], np.asarray(stamina_short)[players]), -1),
+            0.0, 1.0,
+        )
+        heights = (2.06, 1.86)
+        segments, colors, widths = [], [], []
+        for row, player in enumerate(players):
+            base = np.asarray((position[player, 0], position[player, 1], 0.0))
+            width = 3.4 * float(np.clip(head_scale[player], 0.62, 1.55)) * self.style.height_px / 1080.0
+            for bar, height in enumerate(heights):
+                centre = base + np.asarray((0.0, 0.0, height))
+                left = centre - half * right
+                ends = self.camera.project(np.stack((left, centre + half * right)))
+                bar_points[player, 2 * bar : 2 * bar + 2] = ends
+                level = float(levels[row, bar])
+                fill_end = ends[0] + level * (ends[1] - ends[0])
+                segments.append(ends)
+                colors.append((0.06, 0.07, 0.08, 0.72))
+                widths.append(width + 1.2)
+                if level > 0.0:
+                    segments.append(np.stack((ends[0], fill_end)))
+                    if bar == 0:
+                        # Long-term: green when fresh, amber, then red when spent.
+                        colors.append((min(1.0, 2.0 * (1.0 - level)), min(1.0, 2.0 * level), 0.18, 0.98))
+                    else:
+                        colors.append((0.25, 0.72, 1.0, 0.98))
+                    widths.append(width)
+        self.stamina_bars.set_segments(segments)
+        self.stamina_bars.set_color(colors)
+        self.stamina_bars.set_linewidth(widths)
+        self._stamina_bar_points = bar_points
 
     def draw(
         self,
@@ -1159,6 +1229,8 @@ class _ReplayRenderer:
         player_trail: np.ndarray | None = None,
         player_active_trail: np.ndarray | None = None,
         ball_trail: np.ndarray | None = None,
+        stamina_long: np.ndarray | None = None,
+        stamina_short: np.ndarray | None = None,
     ) -> memoryview:
         if elapsed_minutes is None:
             elapsed_minutes = float(seconds) / 60.0
@@ -1215,6 +1287,8 @@ class _ReplayRenderer:
         self.player_heads.set_offsets(head_positions)
         head_scale = body_scale.reshape(count, offsets.shape[0])[:, 10]
         self.player_heads.set_sizes(42.0 * head_scale * head_scale * active)
+        self._draw_stamina_bars(position, active, body_scale.reshape(count, -1)[:, 10],
+                                stamina_long, stamina_short)
         self.player_trails.set_segments([])
         self.ball_trail.set_segments([])
         if player_trail is not None and len(player_trail) > 1:
@@ -1376,13 +1450,9 @@ class _ReplayRenderer:
             )
             metric_index = max(metric_count - 1, 0)
             if metric_index != self._metric_visible_index:
-                self.fig.canvas.restore_region(self._background)
                 self._update_metric_snapshot(self.metric_history[metric_index])
                 self._metric_visible_index = metric_index
-                for artist in self.metric_dynamic_artists:
-                    self.dashboard_ax.draw_artist(artist)
-                self.fig.canvas.blit(self.fig.bbox)
-                self._background = self.fig.canvas.copy_from_bbox(self.fig.bbox)
+                self._draw_metric_text()
         if self.momentum_collection is not None:
             momentum_count = bisect_right(
                 self.momentum_times, float(elapsed_minutes) + 1.0e-9
@@ -1407,21 +1477,24 @@ class _ReplayRenderer:
         self.fig.canvas.blit(self.fig.bbox)
         frame = np.asarray(self.fig.canvas.buffer_rgba())
         height = frame.shape[0]
-        # 흰 번호 sprite는 선수 몸의 투영 bbox 바깥 네 방향 중 빈 곳에 둔다.
-        # 변환 결과는 sprite compositor용 왼쪽 위 원점 pixel 좌표다.
+        # Place the white number sprite on a free side among the four outside the player's
+        # projected body bbox. The result is in top-left-origin pixel coordinates for the compositor.
         frame_height, frame_width = frame.shape[:2]
+        label_points = body_projected
+        if getattr(self, "_stamina_bar_points", None) is not None:
+            label_points = np.concatenate((body_projected, self._stamina_bar_points), axis=1)
         body_display = self.ax.transData.transform(
-            body_projected.reshape(-1, 2)
-        ).reshape(count, offsets.shape[0], 2)
+            label_points.reshape(-1, 2)
+        ).reshape(count, label_points.shape[1], 2)
         body_display[:, :, 1] = frame_height - body_display[:, :, 1]
         body_boxes = np.full((count, 4), np.nan, dtype=np.float64)
         for player in np.flatnonzero(active):
             points = body_display[player]
             body_boxes[player] = (
-                np.min(points[:, 0]) - 2.0,
-                np.min(points[:, 1]) - 2.0,
-                np.max(points[:, 0]) + 2.0,
-                np.max(points[:, 1]) + 2.0,
+                np.nanmin(points[:, 0]) - 2.0,
+                np.nanmin(points[:, 1]) - 2.0,
+                np.nanmax(points[:, 0]) + 2.0,
+                np.nanmax(points[:, 1]) + 2.0,
             )
         ball_display = self.ax.transData.transform(ball_projected[0])
         ball_display[1] = frame_height - ball_display[1]
@@ -1507,6 +1580,15 @@ class _ReplayRenderer:
 
         plt.close(self.fig)
 
+    def _draw_metric_text(self) -> None:
+        """Rebuild the frame background: static panel plus the current metric text."""
+
+        self.fig.canvas.restore_region(self._static_background)
+        if self.dashboard_ax.get_visible():
+            for artist in self.metric_dynamic_artists:
+                self.dashboard_ax.draw_artist(artist)
+        self._background = self.fig.canvas.copy_from_bbox(self.fig.bbox)
+
     def _update_metric_snapshot(self, snapshot: dict) -> None:
         for metric, team_artists in self.metric_block_artists.items():
             entries = snapshot.get("leaders", {}).get(metric, ())
@@ -1580,12 +1662,12 @@ def _start_ffmpeg(
         return subprocess.Popen(command, stdin=subprocess.PIPE)
     except OSError as error:
         raise RuntimeError(
-            f"FFmpeg MP4 encoder를 시작할 수 없다: {executable}"
+            f"cannot start the FFmpeg MP4 encoder: {executable}"
         ) from error
 
 
 def _abort_ffmpeg(process: subprocess.Popen[bytes]) -> None:
-    """실패한 encoder의 pipe와 child를 best-effort로 정리하고 reap한다."""
+    """Best-effort cleanup and reaping of a failed encoder's pipe and child."""
 
     stream = process.stdin
     if stream is not None and not stream.closed:
@@ -1611,7 +1693,7 @@ def _abort_ffmpeg(process: subprocess.Popen[bytes]) -> None:
 def _output_frame_sample(
     output_index: int, *, control_fps: float, fps: int, frame_count: int
 ) -> tuple[int, int, float]:
-    """Video 시각을 감싸는 두 control frame과 선형 보간 비율을 반환한다."""
+    """Return the two control frames bracketing a video time and the linear interpolation ratio."""
 
     source_time = output_index * control_fps / fps
     lower = min(math.floor(source_time), frame_count - 1)
@@ -1621,7 +1703,7 @@ def _output_frame_sample(
 
 
 def _interpolated_visual_state(host, lower: int, upper: int, alpha: float):
-    """연속 visual leaf만 보간하고 사건 경계의 순간이동은 보간하지 않는다."""
+    """Interpolate only continuous visual leaves; teleports at event boundaries are not interpolated."""
 
     lower_position = np.asarray(host.states.players.position[lower])
     lower_ball = np.asarray(host.states.ball.position[lower])
@@ -1659,13 +1741,13 @@ def _build_win_probability_history(
     halftime_ticks: int,
     rate_model,
 ):
-    """병렬 구간 renderer에 전달할 sparse causal win-probability history."""
+    """Sparse causal win-probability history passed to the parallel segment renderer."""
 
     ticks = np.asarray(control_tick, dtype=np.int64)
     half_end = np.asarray(first_half_wall_end_tick, dtype=np.int64)
     scores = np.asarray(score, dtype=np.int64)
     if ticks.ndim != 1 or half_end.shape != ticks.shape or scores.shape != (ticks.size, 2):
-        raise ValueError("win probability history의 frame shape가 서로 일치해야 한다")
+        raise ValueError("win probability history frame shapes must match each other")
     if not ticks.size:
         return ()
     sample_stride = max(1, round(30.0 * control_fps))
@@ -1700,14 +1782,14 @@ def _build_win_probability_history(
 
 
 def _goal_visible_mask(goal_frames, output_count, *, control_fps, fps, hold_frames):
-    """Output frame별 GOAL overlay 가시성을 미리 계산한다.
+    """Precompute GOAL overlay visibility for each output frame.
 
-    원래 loop는 ``previous_source_index``와 ``goal_until``을 carry해서 세그먼트를
-    독립적으로 시작할 수 없었다. 미리 mask로 만들면 output index만으로 결정된다.
+    A loop carrying ``previous_source_index`` and ``goal_until`` could not start segments
+    independently; a precomputed mask depends only on the output index.
     """
 
     visible = np.zeros(output_count, dtype=bool)
-    # Source frame을 처음 소비하는 output 시각부터 overlay 구간을 채운다.
+    # Fill the overlay span from the output time that first consumes the source frame.
     for source in np.flatnonzero(goal_frames):
         begin = math.ceil(int(source) * fps / control_fps)
         while begin < output_count and int(begin * control_fps / fps) < source:
@@ -1721,10 +1803,10 @@ def _goal_visible_mask(goal_frames, output_count, *, control_fps, fps, hold_fram
 def _render_segment(
     job: dict, *, renderer_factory=_ReplayRenderer, encoder_factory=_start_ffmpeg
 ) -> str:
-    """한 output frame 구간만 독립 MP4로 encode한다.
+    """Encode a single output frame range as an independent MP4.
 
-    ``spawn`` 으로 시작하므로 필요한 배열만 담은 자기완결 payload를 받는다. 구간이
-    쓰는 source frame만 잘라 보내 worker마다 전체 trajectory를 옮기지 않는다.
+    Started with ``spawn``, so it receives a self-contained payload with only the needed arrays.
+    Only the source frames the segment uses are sent, so workers do not each move the whole trajectory.
     """
 
     style = job["style"]
@@ -1747,7 +1829,7 @@ def _render_segment(
         )
         stream = process.stdin
         if stream is None:
-            raise RuntimeError("FFmpeg MP4 encoder의 input pipe가 없다")
+                raise RuntimeError("FFmpeg MP4 encoder has no input pipe")
         control_fps = job["control_fps"]
         fps = job["fps"]
         offset = job["source_offset"]
@@ -1817,14 +1899,14 @@ def _render_segment(
             try:
                 stream.write(frame)
             except OSError as error:
-                raise RuntimeError("FFmpeg MP4 frame 전달에 실패했다") from error
+                raise RuntimeError("failed to pass the frame to FFmpeg MP4") from error
         stream.close()
         code = process.wait()
         if code != 0:
-            raise RuntimeError(f"FFmpeg MP4 encoding에 실패했다 (exit code {code})")
+            raise RuntimeError(f"FFmpeg MP4 encoding failed (exit code {code})")
         output = Path(job["path"])
         if not output.is_file() or output.stat().st_size == 0:
-            raise RuntimeError("FFmpeg MP4 encoder가 유효한 output을 만들지 않았다")
+                raise RuntimeError("FFmpeg MP4 encoder did not produce a valid output")
     except BaseException:
         if process is not None:
             _abort_ffmpeg(process)

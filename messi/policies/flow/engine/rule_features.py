@@ -1,4 +1,4 @@
-"""규칙 정책의 기존 고정-shape feature·좌표·영역 판정 leaf."""
+"""Fixed-shape feature, coordinate and area-test leaves of the rule policy."""
 
 from typing import NamedTuple
 
@@ -6,11 +6,11 @@ import jax
 import jax.numpy as jnp
 
 from messi.environment.observation import SharedScene
-from messi.policies.rule_config import RulePolicyConfig
+from messi.policies.flow.engine.rule_config import RulePolicyConfig
 
 
 class _RulePolicyFeatures(NamedTuple):
-    """여러 intent 판단이 공유하는 policy 전용 고정-shape feature."""
+    """Policy-only fixed-shape features shared by several intent decisions."""
 
     ball_distance_squared: jax.Array
     nearest_opponent_distance_squared: jax.Array
@@ -32,7 +32,7 @@ def _policy_features(scene: SharedScene) -> _RulePolicyFeatures:
 
 
 def _target_relative_velocity(scene: SharedScene, target: jax.Array) -> jax.Array:
-    """선택된 teammate에 대해서만 team-frame 상대속도를 생성한다."""
+    """Team-frame velocity relative to the selected teammate only."""
 
     return scene.velocity_team[target] - scene.velocity_team
 
@@ -42,10 +42,10 @@ def _receiver_arrival_eta(
     max_speed: jax.Array,
     config: RulePolicyConfig,
 ) -> jax.Array:
-    """패스 거리 비율과 고정 전방 lead로 정한 receiver 이동시간 prior.
+    """Receiver travel-time prior from a fraction of the pass distance plus a fixed forward lead.
 
-    실제 receiver 위치와 planned target 사이의 변위를 측정한 ETA가 아니다.
-    기본값은 거리 항을 사용하지 않고 forward lead만 가상 이동거리로 사용한다.
+    This is not an ETA measured from the receiver's actual position to the planned target.
+    By default the distance term is unused and only the forward lead counts as travel distance.
     """
 
     receiver_travel = jnp.asarray(
@@ -60,7 +60,7 @@ def _inside_attacking_penalty_area(
     position_team: jax.Array,
     config: "RulePolicyConfig",
 ) -> jax.Array:
-    """공격 방향이 +x인 authoritative SI 좌표에서 penalty area를 판정한다."""
+    """Test for the attacking penalty area in authoritative SI coordinates attacking +x."""
 
     return (
         position_team[:, 0]

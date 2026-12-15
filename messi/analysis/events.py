@@ -1,4 +1,4 @@
-"""compact receipt trajectory에서 sparse event stream을 추출한다."""
+"""Extract a sparse event stream from a compact receipt trajectory."""
 
 from dataclasses import dataclass
 
@@ -58,10 +58,10 @@ class EventStream:
 
 
 def extract_events(receipts, *, team_id=None) -> EventStream:
-    """device synchronization 한 번으로 compact event를 sparse host table로 만든다.
+    """Convert compact events into a sparse host table with a single device synchronization.
 
-    ``team_id``를 주면 receipt에 team column이 없는 event(passive contact, nutmeg)의
-    team을 actor로부터 채운다. 주지 않으면 그 event의 team은 -1로 남는다.
+    When ``team_id`` is given, events whose receipt has no team column (passive contact, nutmeg)
+    take their team from the actor. Otherwise the team of those events stays -1.
     """
     host = jax.device_get(receipts)
     applied = getattr(host, "applied_contact", None)

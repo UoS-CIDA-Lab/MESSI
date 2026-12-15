@@ -1,4 +1,4 @@
-"""Chunk 경계를 넘는 pass·shot causal flight 분석."""
+"""Causal pass and shot flight analysis across chunk boundaries."""
 
 from __future__ import annotations
 
@@ -37,10 +37,10 @@ SHOT_OUTCOMES = (
 
 
 def build_shot_on_target_proxy(releases, attempt_outcomes, release_outcomes):
-    """동일 release 모집단에서 실제 goal과 조준 확인/미확인 GK 접촉을 분리한다.
+    """Separate actual goals from aim-confirmed/unconfirmed GK contacts in the same release population.
 
-    Lower/upper는 saved 분류의 모호성만 확장한 proxy이며 실제 provider SOT의
-    통계적 신뢰구간 또는 수학적 상하한이 아니다.
+    Lower/upper only widen the ambiguity of the saved classification; they are a proxy, not a
+    statistical confidence interval or mathematical bound of the actual provider SOT.
     """
 
     counts = (releases, *attempt_outcomes.values(), *release_outcomes.values())
@@ -48,26 +48,26 @@ def build_shot_on_target_proxy(releases, attempt_outcomes, release_outcomes):
         isinstance(value, bool) or not isinstance(value, Integral) or value < 0
         for value in counts
     ):
-        raise ValueError("shot on-target proxy count는 non-negative 정수여야 한다")
+        raise ValueError("shot on-target proxy counts must be non-negative integers")
     if set(attempt_outcomes) != set(SHOT_OUTCOMES) or set(release_outcomes) != set(
         SHOT_OUTCOMES
     ):
-        raise ValueError("shot on-target proxy outcome key가 일치해야 한다")
+        raise ValueError("shot on-target proxy outcome keys must match")
     if sum(release_outcomes.values()) != releases or any(
         attempt_outcomes[name] > release_outcomes[name] for name in SHOT_OUTCOMES
     ):
-        raise ValueError("shot on-target proxy outcome 모집단이 일치하지 않는다")
+        raise ValueError("shot on-target proxy outcome populations do not match")
     releases = int(releases)
     goals = int(release_outcomes["goal"])
     saves = int(release_outcomes["saved"])
     confirmed = int(attempt_outcomes["saved"])
     unresolved = int(release_outcomes["unresolved"])
     if not 0 <= confirmed <= saves or min(releases, goals, saves, unresolved) < 0:
-        raise ValueError("shot on-target proxy count가 유효하지 않다")
+        raise ValueError("shot on-target proxy counts are invalid")
     lower = goals + confirmed
     upper = goals + saves
     if upper + unresolved > releases:
-        raise ValueError("shot on-target proxy count가 release 모집단을 초과한다")
+        raise ValueError("shot on-target proxy counts exceed the release population")
     return {
         "basis": "near_goal_forward_release_actual_goal_or_geometry_confirmed_save",
         "comparability": "provider_proxy_not_equivalent",
@@ -91,26 +91,26 @@ def build_shot_release_geometry(
     box_known_count=0,
     in_box_count=0,
 ):
-    """Near-goal release의 거리·box를 coverage와 함께 같은 모집단으로 반환한다."""
+    """Return near-goal release distance and box with coverage over the same population."""
 
     counts = (releases, distance_known_count, box_known_count, in_box_count)
     if any(
         isinstance(value, bool) or not isinstance(value, Integral) or value < 0
         for value in counts
     ):
-        raise ValueError("shot release geometry count는 non-negative 정수여야 한다")
+        raise ValueError("shot release geometry counts must be non-negative integers")
     if (
         distance_known_count > releases
         or not in_box_count <= box_known_count <= releases
     ):
-        raise ValueError("shot release geometry의 분자·분모가 일치하지 않는다")
+        raise ValueError("shot release geometry numerator and denominator do not match")
     total_distance = float(distance_sum_m)
     if (
         not np.isfinite(total_distance)
         or total_distance < 0
         or (not distance_known_count and total_distance != 0.0)
     ):
-        raise ValueError("shot release 거리 합계가 유효하지 않다")
+        raise ValueError("shot release distance sum is invalid")
     return {
         "basis": "near_goal_forward_release_geometry_not_DFL_provider_shots",
         "release_count": int(releases),
@@ -133,12 +133,12 @@ def build_shot_release_geometry(
 
 
 def validate_shot_release_geometry(value, releases):
-    """Legacy 미측정은 unknown으로 남기고 제공된 파생 값의 불일치는 거부한다."""
+    """Leave legacy unmeasured values as unknown and reject inconsistent derived values."""
 
     if value is None:
         return build_shot_release_geometry(releases)
     if not isinstance(value, dict):
-        raise TypeError("shot_release_geometry는 mapping이어야 한다")
+        raise TypeError("shot_release_geometry must be a mapping")
     expected = build_shot_release_geometry(
         releases,
         distance_known_count=value.get("distance_known_count"),
@@ -147,7 +147,7 @@ def validate_shot_release_geometry(value, releases):
         in_box_count=value.get("in_box_count"),
     )
     if set(value) != set(expected):
-        raise ValueError("shot_release_geometry key contract가 일치해야 한다")
+        raise ValueError("shot_release_geometry key contract must match")
     for key, expected_value in expected.items():
         observed = value[key]
         if isinstance(expected_value, float):
@@ -162,7 +162,7 @@ def validate_shot_release_geometry(value, releases):
                 type(observed) is type(expected_value) and observed == expected_value
             )
         if not valid:
-            raise ValueError(f"shot_release_geometry의 {key}가 원시 count와 다르다")
+            raise ValueError(f"shot_release_geometry {key} differs from the raw count")
     return expected
 
 
@@ -180,7 +180,7 @@ def merge_shot_release_geometry(rows):
 
 
 def _shot_geometry(row, goal_line_x: float):
-    """Attack-normalized release에서 goal까지의 남은 거리와 방향을 꺼낸다."""
+    """Extract the remaining distance and direction to goal from an attack-normalized release."""
 
     source = row.get("attack_normalized_source_position")
     direction = row.get("attack_normalized_direction")
@@ -190,7 +190,7 @@ def _shot_geometry(row, goal_line_x: float):
         return None
     goal_line_x = float(goal_line_x)
     if not np.isfinite(goal_line_x) or goal_line_x <= 0.0:
-        raise ValueError("goal_line_x는 유한한 양수여야 한다")
+        raise ValueError("goal_line_x must be a finite positive number")
     remaining = goal_line_x - float(source[0])
     return (
         remaining,
@@ -202,11 +202,11 @@ def _shot_geometry(row, goal_line_x: float):
 
 
 def is_shot_attempt(row, *, goal_line_x: float = 52.5) -> bool:
-    """Release 방향의 정확도와 무관하게 shot attempt인지 판별한다.
+    """Decide whether a release is a shot attempt, regardless of its directional accuracy.
 
-    SHOOT intent는 clearance와 goalkeeper distribution도 함께 쓰므로 goal 근처
-    forward release만 attempt로 센다. 조준이 mouth를 벗어난 release도 attempt이며
-    on-target 여부는 :func:`is_goal_directed_shot`이 따로 판정한다.
+    The SHOOT intent is also used for clearances and goalkeeper distribution, so only forward
+    releases near goal count as attempts. A release aimed outside the mouth is still an attempt;
+    whether it is on target is decided separately by :func:`is_goal_directed_shot`.
     """
 
     geometry = _shot_geometry(row, goal_line_x)
@@ -219,14 +219,14 @@ def is_shot_attempt(row, *, goal_line_x: float = 52.5) -> bool:
 
 
 def is_goal_directed_shot(row, *, goal_line_x: float = 52.5) -> bool:
-    """Release가 goal mouth를 폭과 crossbar 높이 모두에서 통과하는지 판별한다.
+    """Decide whether a release passes through the goal mouth within both width and crossbar height.
 
-    ``release_velocity``(contact response가 공에 실제로 준 3D 속도)가 있으면 진공
-    탄도로 goal line 도달 시각의 y와 z를 본다. 높이는 **상한만** 본다. Goal line 전에
-    착지하는 shot은 같은 수평 방향으로 굴러 들어가므로 off target이 아니고, 판정에서
-    빠져야 하는 것은 crossbar를 넘는 shot뿐이다. 항력과 Magnus, rolling 감속은
-    무시하므로 굴러서 goal 앞에 멈추는 shot도 on target으로 센다. 속도가 없는 legacy
-    row는 요청 방향의 2D ray만 보는 이전 판정으로 되돌아간다.
+    When ``release_velocity`` (the 3D velocity the contact response actually gave the ball) is
+    present, the vacuum trajectory gives y and z at the time it reaches the goal line. Height checks
+    **only the upper bound**: a shot that lands before the goal line rolls on in the same horizontal
+    direction and is not off target, so only shots over the crossbar must be excluded. Drag, Magnus
+    and rolling deceleration are ignored, so a shot that rolls to a stop in front of goal also counts
+    as on target. Legacy rows without velocity fall back to a 2D ray along the requested direction.
     """
 
     geometry = _shot_geometry(row, goal_line_x)
@@ -259,14 +259,14 @@ class CausalSummary:
     shot_outcomes: dict[str, int]
     pass_map: tuple[dict[str, object], ...]
     shot_map: tuple[dict[str, object], ...]
-    # pass_map과 같은 순서의 regulation match tick. 빈 tuple은 이 field가 없던
-    # legacy/in-memory summary이며 report가 source_frame으로 fallback한다.
+    # Regulation match ticks in the same order as pass_map. An empty tuple marks a legacy/in-memory
+    # summary without this field; the report then falls back to source_frame.
     pass_source_match_ticks: tuple[int, ...] = ()
     release_observation: dict = field(default_factory=dict)
 
 
 class CausalEventResolver:
-    """Dense trajectory 대신 하나의 pending ball flight만 유지한다."""
+    """Keep a single pending ball flight instead of a dense trajectory."""
 
     def __init__(
         self,
@@ -282,7 +282,7 @@ class CausalEventResolver:
         else:
             self._goalkeeper = np.asarray(is_goalkeeper, dtype=bool)
             if self._goalkeeper.shape != self._team.shape:
-                raise ValueError("is_goalkeeper는 team_id와 같은 shape여야 한다")
+                raise ValueError("is_goalkeeper must have the same shape as team_id")
         self._physics_substeps_per_frame = int(timebase.decimation)
         self._same_actor_lock_substeps = max(
             1,
@@ -297,10 +297,10 @@ class CausalEventResolver:
         self._previous_first_half_wall_end_tick: int | None = None
 
     def seed_period(self, first_half_wall_end_tick) -> None:
-        """첫 post-step frame 전에 period marker를 host carry에 넣는다."""
+        """Put the period marker into the host carry before the first post-step frame."""
 
         if self._previous_first_half_wall_end_tick is not None:
-            raise RuntimeError("period marker는 첫 chunk 전에 한 번만 seed할 수 있다")
+            raise RuntimeError("the period marker can be seeded only once, before the first chunk")
         self._previous_first_half_wall_end_tick = int(
             np.asarray(first_half_wall_end_tick)
         )
@@ -374,7 +374,7 @@ class CausalEventResolver:
         else:
             row["attack_normalized_terminal_position"] = None
         if intent == INTENT_PASS:
-            # actor가 source와 같으면 호출자가 kind를 same_actor_retouch로 넘긴다.
+            # When the actor equals the source, the caller passes kind as same_actor_retouch.
             completed = kind == "contact" and terminal_team == source_team
             row["completed"] = completed
             if kind == "goal":
@@ -423,7 +423,7 @@ class CausalEventResolver:
         self._pending = None
 
     def _remember_opponent_deflection(self, *, frame: int, actor: int, kind: str):
-        """Flight를 계속 추적하되 첫 상대 저지를 최종 아웃과 구분해 보존한다."""
+        """Keep tracking the flight but preserve the first opponent interception separately from the final out."""
 
         if self._pending is None or "first_opponent_deflection" in self._pending:
             return

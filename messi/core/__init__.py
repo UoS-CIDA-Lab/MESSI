@@ -1,4 +1,4 @@
-"""MESSI 환경의 core contract."""
+"""Core contracts of the MESSI environment."""
 
 from messi.core.action import (
     ACTION_CONTINUOUS_DIM,
@@ -68,9 +68,7 @@ from messi.core.contact import (
 from messi.core.contact_response import (
     ContactResolution,
     ContactResponsePhysics,
-    ControlResponse,
     resolve_contact_response,
-    resolve_control_response,
 )
 from messi.core.contest import (
     SAMPLE_CONTEST,
@@ -117,6 +115,7 @@ from messi.core.goalkeeper import (
 from messi.core.movement import (
     PlayerPhysics,
     decode_desired_velocity,
+    dive_speed_cap,
     step_locomotion,
     step_velocity,
 )
@@ -150,6 +149,7 @@ from messi.core.randomness import (
     validate_prng_key,
 )
 from messi.core.restart import (
+    REAL_DEAD_TIME_RESTART_PHYSICS,
     RestartPhysics,
     RestartPreparation,
     RestartRelease,
@@ -163,6 +163,8 @@ from messi.core.restart import (
     restart_active,
     restart_actor_mask,
     restart_taker_release_pose,
+    stoppage_dead_time_elapsed,
+    stoppage_dead_time_ticks,
 )
 from messi.core.restart_retouch import (
     RestartRetouchEvent,
@@ -193,6 +195,7 @@ from messi.core.stamina import (
     compute_kinematics,
     effective_speed_limit,
     recover_short_stamina_at_rest,
+    short_fast_store,
     step_stamina_from_kinematics,
 )
 from messi.core.state import (
@@ -275,7 +278,6 @@ __all__ = [
     "ContestResult",
     "ControlFrameReceipt",
     "ControlFrameResult",
-    "ControlResponse",
     "DisciplineClassification",
     "FootActuation",
     "FoulEvent",
@@ -336,6 +338,7 @@ __all__ = [
     "compute_kinematics",
     "continuous_restart_approach_enabled",
     "decode_desired_velocity",
+    "dive_speed_cap",
     "decode_physics_action",
     "detect_boundary_crossing",
     "detect_goal_frame_contact",
@@ -356,6 +359,9 @@ __all__ = [
     "evaluate_contact_geometry",
     "event_random_key",
     "forced_release_delay_substeps",
+    "REAL_DEAD_TIME_RESTART_PHYSICS",
+    "stoppage_dead_time_elapsed",
+    "stoppage_dead_time_ticks",
     "frame_random_key",
     "goalkeeper_hand_allowed_mask",
     "goalkeeper_hand_anchor",
@@ -372,6 +378,7 @@ __all__ = [
     "realize_bench",
     "realize_roster",
     "recover_short_stamina_at_rest",
+    "short_fast_store",
     "release_held_ball",
     "release_restart",
     "repair_restart_taker",
@@ -382,7 +389,6 @@ __all__ = [
     "resolve_contest",
     "resolve_contest_foul",
     "resolve_contest_sample",
-    "resolve_control_response",
     "resolve_goalkeeper_holding_expiry",
     "resolve_offside",
     "resolve_restart_retouch",

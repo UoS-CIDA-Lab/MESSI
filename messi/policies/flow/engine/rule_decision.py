@@ -1,9 +1,9 @@
-"""규칙 정책의 기존 receiver 보너스·점유 macro 가치 leaf."""
+"""Receiver bonus and possession macro-value leaves of the rule policy."""
 
 import jax
 import jax.numpy as jnp
 
-from messi.policies.rule_config import RulePolicyConfig
+from messi.policies.flow.engine.rule_config import RulePolicyConfig
 from messi.core.action import INTENT_SHOOT, INTENT_PASS, INTENT_CONTROL
 
 
@@ -15,7 +15,7 @@ def _inside_box_receiver_score_bonus(
     carrier_inside_box: jax.Array,
     config: "RulePolicyConfig",
 ) -> jax.Array:
-    """더 좋은 박스 안 슛을 만드는 안전한 진입·연결 패스의 선택 보너스."""
+    """Selection bonus for safe entry/link passes that create a better shot inside the box."""
 
     gain = jnp.maximum(
         jnp.asarray(receiver_shot_quality, jnp.float32)
@@ -43,7 +43,7 @@ def _release_urgency_control_scale(
     viable_release: jax.Array,
     config: "RulePolicyConfig",
 ) -> jax.Array:
-    """유효한 release가 있는 장기 점유에서만 CONTROL 가치를 완만히 낮춘다."""
+    """Gradually lower the CONTROL value only in long possessions that have a viable release."""
 
     elapsed = jnp.asarray(possession_episode_ticks, jnp.float32)
     start = jnp.float32(config.release_urgency_start_ticks)
@@ -70,7 +70,7 @@ def _box_possession_macro_values(
     target_in_service_zone: jax.Array,
     config: "RulePolicyConfig",
 ) -> tuple[jax.Array, jax.Array]:
-    """박스 안에서 더 좋은 슛을 만들지 않는 recycle과 CONTROL만 할인한다."""
+    """Inside the box, discount only recycling passes and CONTROL that do not create a better shot."""
 
     receiver_gain = jnp.maximum(
         receiver_shot_quality - carrier_shot_quality, jnp.float32(0.0)
@@ -104,11 +104,11 @@ def _select_receiver(
     receiver_space_score, specialist_preference, pass_actor_valid,
     scene, restart_kind, pass_actor, config,
 ):
-    """기존 안전 gate 뒤의 [N] 점수에서 score·int32[] target·bool[] 유효성을 반환한다.
+    """Return score, int32[] target and bool[] validity from the [N] scores after the safety gate.
 
-    N>=1이고 scene 위치는 SI/team-frame이다. 안전 mask는 caller가 계산한다.
-    동점은 첫 slot이며 모든 slot이 unsafe면 score=-inf, target=0, 유효성=false다.
-    입력의 추가 검증이나 별도 물리 gate를 만들지 않는다.
+    N>=1 and scene positions are SI/team-frame. The caller computes the safety mask.
+    Ties go to the first slot; if every slot is unsafe, score=-inf, target=0, validity=false.
+    No further input validation or separate physics gate is applied.
     """
     has_box_improvement = jnp.any(
         safe_receiver & (box_receiver_bonus > 0.0)
@@ -135,11 +135,11 @@ def _select_possession_macro(
     pass_dwell_met, quick_relay, carry_release, pass_macro_value,
     pressure_escape_release, control_macro_value, forced_close_shot,
 ):
-    """기존 [N] eligibility로 SHOOT/PASS/CONTROL 동점 순서와 강제 슛을 보존한다.
+    """Pick SHOOT/PASS/CONTROL from [N] eligibility, keeping the tie order and forced shots.
 
-    availability는 [N,5] intent mask다. 반환은 bool[N] availability와 int32[N]
-    intent다. 전부 비활성이면 availability=false이며 fallback slot0의 intent는
-    SHOOT로 남지만 caller가 적용 여부를 판단한다. random key를 소비하지 않는다.
+    availability is an [N,5] intent mask. Returns bool[N] availability and int32[N]
+    intent. If nothing is available, availability=false and the fallback slot-0 intent
+    stays SHOOT; the caller decides whether to apply it. Consumes no random key.
     """
     macro_value = jnp.stack(
         (

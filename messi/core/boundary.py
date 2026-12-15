@@ -1,4 +1,4 @@
-"""공 전체의 swept boundary crossing과 restart state transition."""
+"""Swept whole-ball boundary crossing and restart state transition."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
+from messi.core.indexed import add_at
 from messi.core.constants import (
     BALL_EVENT_CORNER,
     BALL_EVENT_GOAL,
@@ -40,7 +41,7 @@ _GEOMETRY_EPS = 1.0e-6
 
 @dataclass(frozen=True, slots=True)
 class GoalGeometry:
-    """IFAB pitch goal과 goal-area의 고정 치수."""
+    """Fixed dimensions of the IFAB pitch goal and goal area."""
 
     width_m: float = 7.32
     height_m: float = 2.44
@@ -54,7 +55,7 @@ class GoalGeometry:
         ):
             value = require_float32_representable(name, getattr(self, name))
             if not lower <= value <= upper:
-                raise ValueError(f"{name}은 [{lower}, {upper}] 범위여야 한다")
+                raise ValueError(f"{name} must be in [{lower}, {upper}]")
 
 
 _DEFAULT_GOAL = GoalGeometry()
@@ -62,7 +63,7 @@ _DEFAULT_BALL = BallGeometry()
 
 
 class BoundaryCrossing(NamedTuple):
-    """한 직선 segment에서 처음 발생한 complete-ball crossing."""
+    """First complete-ball crossing on one straight segment."""
 
     occurred: jax.Array
     axis: jax.Array
@@ -72,7 +73,7 @@ class BoundaryCrossing(NamedTuple):
 
 
 class BoundaryEvent(NamedTuple):
-    """Goal 또는 out-of-play로 분류된 fixed-shape event."""
+    """Fixed-shape event classified as a goal or out of play."""
 
     occurred: jax.Array
     kind: jax.Array
@@ -83,7 +84,7 @@ class BoundaryEvent(NamedTuple):
 
 
 class BoundaryResolution(NamedTuple):
-    """Boundary event가 반영된 authoritative state."""
+    """Authoritative state with the boundary event applied."""
 
     state: object
     event: BoundaryEvent
@@ -121,7 +122,7 @@ def detect_boundary_crossing(
     goal: GoalGeometry = _DEFAULT_GOAL,
     ball: BallGeometry = _DEFAULT_BALL,
 ) -> BoundaryCrossing:
-    """공 전체가 가장 먼저 넘은 goal line 또는 touchline을 검출한다."""
+    """Detect the goal line or touchline the whole ball crossed first."""
 
     before = jnp.asarray(position_before)
     after = jnp.asarray(position_after)
@@ -185,7 +186,7 @@ def classify_boundary_event(
     attack_direction: jax.Array,
     kickoff_team: jax.Array,
 ) -> BoundaryEvent:
-    """마지막 접촉 provenance와 공격 방향으로 crossing을 분류한다."""
+    """Classify a crossing by last-contact provenance and attacking direction."""
 
     team_plus = jnp.where(attack_direction[TEAM_0] > 0.0, TEAM_0, TEAM_1).astype(
         jnp.int32
@@ -323,7 +324,7 @@ def resolve_boundary_crossing(
     goal: GoalGeometry = _DEFAULT_GOAL,
     ball: BallGeometry = _DEFAULT_BALL,
 ) -> BoundaryResolution:
-    """Goal과 out-of-play를 score, dead ball과 restart state에 반영한다."""
+    """Apply a goal or out-of-play to the score, dead ball and restart state."""
 
     raw = classify_boundary_event(
         crossing,
@@ -401,7 +402,7 @@ def resolve_boundary_crossing(
         field_half_extent=field_half_extent,
     )
     safe_scoring_team = jnp.clip(raw.scoring_team, TEAM_0, TEAM_1)
-    score = state.score.at[safe_scoring_team].add(
+    score = add_at(state.score, safe_scoring_team, 
         goal_awarded.astype(state.score.dtype)
     )
     candidate = state._replace(
@@ -419,6 +420,9 @@ def resolve_boundary_crossing(
             player=jnp.int32(NO_PLAYER),
             previous_team=state.possession.team.astype(jnp.int32),
             control_ticks=jnp.int32(0),
+            pressure_owner=jnp.int32(NO_PLAYER),
+            pressure_actor=jnp.int32(NO_PLAYER),
+            pressure_seconds=jnp.float32(0.0),
         ),
         restart=state.restart._replace(
             kind=restart_kind,

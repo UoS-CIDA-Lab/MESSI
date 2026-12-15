@@ -1,4 +1,4 @@
-"""Player-player body collision의 static configuration."""
+"""Static configuration of player-player body collision."""
 
 from __future__ import annotations
 
@@ -10,14 +10,13 @@ from messi.core.numeric import require_float32_representable
 
 @dataclass(frozen=True, slots=True)
 class BodyCollision:
-    """FootballWorld body 치수에서 면적 등가 원을 만드는 collision envelope."""
+    """Collision envelope that builds an area-equivalent circle from torso dimensions."""
 
     shoulder_width_m: float = 0.50
     torso_depth_m: float = 0.20
-
     @property
     def effective_diameter_m(self) -> float:
-        """Capsule footprint와 면적이 같은 원의 지름."""
+        """Diameter of the circle with the same area as the capsule footprint."""
 
         core_length = self.shoulder_width_m - self.torso_depth_m
         area = (
@@ -31,30 +30,42 @@ class BodyCollision:
         )
         depth = require_float32_representable("torso_depth_m", self.torso_depth_m)
         if not 0.10 <= shoulder <= 0.80:
-            raise ValueError("shoulder_width_m은 [0.10, 0.80] 범위여야 한다")
+            raise ValueError("shoulder_width_m must be in [0.10, 0.80]")
         if not 0.05 <= depth <= shoulder:
-            raise ValueError("torso_depth_m은 [0.05, shoulder_width_m] 범위여야 한다")
+            raise ValueError("torso_depth_m must be in [0.05, shoulder_width_m]")
 
 
 @dataclass(frozen=True, slots=True)
 class CollisionPhysics:
-    """충돌 impulse와 bounded separation 설정."""
+    """Collision impulse and bounded separation settings."""
 
     normal_restitution: float = 0.05
     separation_iterations: int = 1
+    attribution_speed_margin_mps: float = 0.75
+    attribution_speed_share: float = 0.60
 
     def __post_init__(self) -> None:
         restitution = require_float32_representable(
             "normal_restitution", self.normal_restitution
         )
         if not 0.0 <= restitution <= 1.0:
-            raise ValueError("normal_restitution은 [0, 1] 범위여야 한다")
+            raise ValueError("normal_restitution must be in [0, 1]")
         if (
             not isinstance(self.separation_iterations, int)
             or isinstance(self.separation_iterations, bool)
             or not 1 <= self.separation_iterations <= 8
         ):
-            raise ValueError("separation_iterations는 [1, 8] 정수여야 한다")
+            raise ValueError("separation_iterations must be an integer in [1, 8]")
+        margin = require_float32_representable(
+            "attribution_speed_margin_mps", self.attribution_speed_margin_mps
+        )
+        share = require_float32_representable(
+            "attribution_speed_share", self.attribution_speed_share
+        )
+        if margin < 0.0:
+            raise ValueError("attribution_speed_margin_mps must be non-negative")
+        if not 0.5 <= share <= 1.0:
+            raise ValueError("attribution_speed_share must be in [0.5, 1]")
 
 
 __all__ = ["BodyCollision", "CollisionPhysics"]

@@ -1,4 +1,4 @@
-"""고정 horizon environment rollout과 final-state advance."""
+"""Fixed-horizon environment rollout and final-state advance."""
 
 from __future__ import annotations
 
@@ -37,41 +37,41 @@ from messi.environment.episode import (
 
 
 class EventReceiptTrajectory(NamedTuple):
-    """평가·분석 전용 compact event trajectory."""
+    """Compact event trajectory for evaluation and analysis only."""
 
     final_state: object
     receipts: ControlFrameReceipt
 
 
 class ReplayResult(NamedTuple):
-    """Trajectory를 저장하지 않는 strict replay 결과."""
+    """Strict replay result that does not store a trajectory."""
 
     final_state: object
     override_valid: jax.Array
 
 
 def _require_max_steps(max_steps: int) -> int:
-    """Static rollout 길이를 int32 loop/index contract로 검증한다."""
+    """Validate the static rollout length against the int32 loop/index contract."""
 
     try:
         return require_bounded_integer("max_steps", max_steps, minimum=1)
     except TypeError as error:
-        raise ValueError("max_steps는 양의 정수여야 한다") from error
+        raise ValueError("max_steps must be a positive integer") from error
 
 
 def _bounded_step_budget(step_budget, *, max_steps: int) -> jax.Array:
-    """큰 host integer도 int32 cast 전에 static chunk 범위로 clamp한다."""
+    """Clamp even large host integers to the static chunk range before the int32 cast."""
 
     if isinstance(step_budget, Integral):
         step_budget = min(max(int(step_budget), 0), max_steps)
     budget = jnp.asarray(step_budget)
     if budget.shape != ():
-        raise ValueError("step_budget은 scalar여야 한다")
+        raise ValueError("step_budget must be a scalar")
     return jnp.clip(budget, 0, max_steps).astype(jnp.int32)
 
 
 class ManagerBoundaryState(NamedTuple):
-    """Caller가 처리했다고 확인한 마지막 restart identity."""
+    """Last restart identity the caller has confirmed as handled."""
 
     kind: jax.Array
     team: jax.Array
@@ -80,7 +80,7 @@ class ManagerBoundaryState(NamedTuple):
 
 
 class ManagedAdvanceResult(NamedTuple):
-    """고정 최대 chunk에서 실제로 진행한 match-aware final carry."""
+    """Match-aware final carry actually advanced within a fixed maximum chunk."""
 
     final_state: object
     steps_executed: jax.Array
@@ -103,7 +103,7 @@ def empty_manager_boundary() -> ManagerBoundaryState:
 
 
 def acknowledge_manager_boundary(state) -> ManagerBoundaryState:
-    """현재 restart를 처리 완료한 boundary identity로 기록한다."""
+    """Record the current restart as the handled boundary identity."""
 
     active = restart_active(state.restart.kind)
     return ManagerBoundaryState(
@@ -137,19 +137,19 @@ def make_managed_advance(
     timebase: Timebase = DEFAULT_TIMEBASE,
     **transition_kwargs,
 ):
-    """고정 최대 길이의 resumable match-aware final-state kernel을 만든다.
+    """Build a resumable match-aware final-state kernel of fixed maximum length.
 
-    ``step_budget``은 runtime scalar이며 ``[0, max_steps]``로 clamp된다. 새 restart가
-    열리면 그 step까지 반영한 뒤 반환한다. Caller는 management transition을 적용하고
-    :func:`acknowledge_manager_boundary`로 새 identity를 확인한 뒤 같은 ``match_key``로
-    재개한다.
+    ``step_budget`` is a runtime scalar clamped to ``[0, max_steps]``. When a new restart
+    opens, the kernel returns after applying that step. The caller applies the management
+    transition, confirms the new identity with :func:`acknowledge_manager_boundary`, and
+    resumes with the same ``match_key``.
     """
 
     max_steps = _require_max_steps(max_steps)
     if not isinstance(config, MatchConfig):
-        raise TypeError("config는 MatchConfig여야 한다")
+        raise TypeError("config must be a MatchConfig")
     if not isinstance(timebase, Timebase):
-        raise TypeError("timebase는 Timebase여야 한다")
+        raise TypeError("timebase must be a Timebase")
     transition_kwargs = dict(transition_kwargs)
     transition_kwargs["field_half_extent"] = require_float32_field_half_extent(
         transition_kwargs.get("field_half_extent", (52.5, 34.0))
@@ -172,12 +172,12 @@ def make_managed_advance(
     ) -> ManagedAdvanceResult:
         validate_prng_key(match_key, name="match_key")
         if not isinstance(setup, MatchSetup):
-            raise TypeError("setup은 MatchSetup이어야 한다")
+            raise TypeError("setup must be a MatchSetup")
         if not isinstance(acknowledged_boundary, ManagerBoundaryState):
-            raise TypeError("acknowledged_boundary는 ManagerBoundaryState여야 한다")
+            raise TypeError("acknowledged_boundary must be a ManagerBoundaryState")
         for leaf in jax.tree.leaves(actions):
             if leaf.ndim < 1 or leaf.shape[0] != max_steps:
-                raise ValueError("actions의 time축은 max_steps와 같아야 한다")
+                raise ValueError("the time axis of actions must equal max_steps")
         safe_budget = _bounded_step_budget(step_budget, max_steps=max_steps)
         initial_status = match_status(
             initial_state, roster, config=config, timebase=timebase
@@ -262,7 +262,7 @@ def make_managed_advance(
 
 
 def _fully_specified(*overrides) -> jax.Array:
-    """Override PyTree에 stochastic sampling sentinel이 없는지 고정 shape로 검사한다."""
+    """Check with fixed shapes that an override PyTree holds no stochastic sampling sentinel."""
 
     valid = jnp.bool_(True)
     for override in overrides:
@@ -274,17 +274,17 @@ def _fully_specified(*overrides) -> jax.Array:
 
 
 def _validate_rollout_time_axes(actions, **trajectories) -> int:
-    """Rollout PyTree의 고정 time축을 Python shape metadata로 검증한다."""
+    """Validate the fixed time axis of rollout PyTrees from Python shape metadata."""
 
     action_leaves = jax.tree.leaves(actions)
     if not action_leaves or action_leaves[0].ndim < 1:
-        raise ValueError("actions는 선두 time축을 가져야 한다")
+        raise ValueError("actions must have a leading time axis")
     horizon = action_leaves[0].shape[0]
 
     def validate(name, tree):
         for leaf in jax.tree.leaves(tree):
             if leaf.ndim < 1 or leaf.shape[0] != horizon:
-                raise ValueError(f"{name}의 선두 time축은 actions와 같아야 한다")
+                raise ValueError(f"{name} must have the same leading time axis as actions")
 
     validate("actions", actions)
     for name, tree in trajectories.items():
@@ -300,7 +300,7 @@ def advance_control(
     match_key: jax.Array,
     **kwargs,
 ):
-    """Override와 receipt가 없는 일반 학습용 final-state rollout."""
+    """Plain training final-state rollout without overrides or receipts."""
 
     _validate_rollout_time_axes(actions)
 
@@ -318,7 +318,7 @@ def collect_event_receipts(
     match_key: jax.Array,
     **kwargs,
 ) -> EventReceiptTrajectory:
-    """Sampling 경기를 별도 실행해 compact event trajectory를 수집한다."""
+    """Run sampling matches separately and collect the compact event trajectory."""
 
     _validate_rollout_time_axes(actions)
 
@@ -337,7 +337,7 @@ def collect_event_receipts(
 
 
 def evaluate_control(initial_state, roster, actions, match_key: jax.Array, **kwargs):
-    """Event를 요청하지 않는 일반 Evaluation; Training과 같은 graph를 사용한다."""
+    """Plain evaluation that requests no events; uses the same graph as training."""
     return advance_control(initial_state, roster, actions, match_key, **kwargs)
 
 
@@ -350,11 +350,11 @@ def advance_control_replay(
     body_foul_overrides=None,
     **kwargs,
 ):
-    """Override를 적용하고 전체 rollout의 strict validity만 보존한다.
+    """Apply overrides and keep only the strict validity of the whole rollout.
 
-    Body-foul trajectory를 생략하거나 어느 field든 ``SAMPLE_CONTEST``를 포함하면
-    sampling 실행은 가능하지만 결과 validity는 반드시 ``False``다. Strict 성공에는 두
-    override trajectory의 모든 확률 출력을 명시해야 한다.
+    If the body-foul trajectory is omitted or any field contains ``SAMPLE_CONTEST``,
+    the sampling run still executes but the resulting validity is always ``False``. Strict
+    success requires every probability output of both override trajectories to be explicit.
     """
 
     _validate_rollout_time_axes(
@@ -408,7 +408,7 @@ def evaluate_control_replay(
     body_foul_overrides=None,
     **kwargs,
 ):
-    """Event trajectory 없이 strict validity scalar만 유지하는 Replay Evaluation."""
+    """Replay evaluation that keeps only the strict validity scalar, without an event trajectory."""
     return advance_control_replay(
         initial_state,
         roster,
@@ -429,7 +429,7 @@ def collect_replay_event_receipts(
     body_foul_overrides=None,
     **kwargs,
 ) -> EventReceiptTrajectory:
-    """실제 경기 override를 적용하며 compact event trajectory를 수집한다."""
+    """Apply real-match overrides and collect the compact event trajectory."""
 
     _validate_rollout_time_axes(
         actions,
@@ -468,17 +468,17 @@ def collect_replay_event_receipts(
 
 
 def _validate_batch_inputs(initial_states, match_keys: jax.Array, **trees) -> None:
-    """Public batch 경계에서 모든 PyTree의 선두 match축을 trace-time 검증한다."""
+    """Trace-time check of the leading match axis of every PyTree at the public batch boundary."""
 
     control_tick = initial_states.control_tick
     if control_tick.ndim != 1:
-        raise ValueError("initial_states는 선두 match batch축을 가져야 한다")
+        raise ValueError("initial_states must have a leading match batch axis")
     batch_size = control_tick.shape[0]
 
     def validate_tree(name, tree):
         for leaf in jax.tree.leaves(tree):
             if leaf.ndim < 1 or leaf.shape[0] != batch_size:
-                raise ValueError(f"{name}의 선두 batch축은 initial_states와 같아야 한다")
+                raise ValueError(f"{name} must have the same leading batch axis as initial_states")
 
     validate_tree("initial_states", initial_states)
     validate_tree("match_keys", match_keys)
@@ -488,7 +488,7 @@ def _validate_batch_inputs(initial_states, match_keys: jax.Array, **trees) -> No
 
 
 def _map_independent_matches(function, *trees, device_mapper=None):
-    """경기 batch를 단일 device에서는 `vmap`, 다중 device에서는 `pmap`한다."""
+    """Run the match batch with `vmap` on a single device and `pmap` on several devices."""
 
     batch_size = trees[0].control_tick.shape[0]
     local_devices = jax.local_devices()
@@ -519,10 +519,21 @@ def _map_independent_matches(function, *trees, device_mapper=None):
         )
 
     def add_device_axis(tree):
-        return jax.tree.map(
-            lambda leaf: leaf.reshape((device_count, local_batch, *leaf.shape[1:])),
-            pad_batch(tree),
-        )
+        def reshape_leaf(leaf):
+            reshaped = leaf.reshape((device_count, local_batch, *leaf.shape[1:]))
+            sharding = reshaped.sharding
+            if isinstance(sharding, jax.sharding.NamedSharding):
+                # Flattening a pmap result can leave it replicated. Reattach the
+                # device-axis sharding before feeding it to the next pmap chunk.
+                axis = sharding.mesh.axis_names[0]
+                expected = jax.sharding.NamedSharding(
+                    sharding.mesh, jax.sharding.PartitionSpec(axis)
+                )
+                if sharding != expected:
+                    reshaped = jax.device_put(reshaped, expected)
+            return reshaped
+
+        return jax.tree.map(reshape_leaf, pad_batch(tree))
 
     sharded_trees = tuple(add_device_axis(tree) for tree in trees)
     mapper = device_mapper
@@ -541,7 +552,7 @@ def advance_control_batch(
     match_keys: jax.Array,
     **kwargs,
 ):
-    """Training 경기를 단일 device에서는 `vmap`, 다중 device에서는 `pmap`한다."""
+    """Run training matches with `vmap` on a single device and `pmap` on several devices."""
 
     _validate_batch_inputs(
         initial_states,
@@ -573,7 +584,7 @@ def advance_control_replay_batch(
     body_foul_overrides=None,
     **kwargs,
 ):
-    """Replay 경기를 단일 device에서는 `vmap`, 다중 device에서는 `pmap`한다."""
+    """Run replay matches with `vmap` on a single device and `pmap` on several devices."""
 
     _validate_batch_inputs(
         initial_states,

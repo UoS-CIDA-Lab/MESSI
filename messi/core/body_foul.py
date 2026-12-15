@@ -1,4 +1,4 @@
-"""실현된 상대 선수 body impact의 direct-contact foul 판정."""
+"""Direct-contact foul decision for a realized body impact between opponents."""
 
 from __future__ import annotations
 
@@ -8,8 +8,10 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
+from messi.core import vec
+from messi.core.indexed import add_at, set_at
 from messi.core.action import INTENT_CHALLENGE
-from messi.core.collision import PlayerImpactFacts
+from messi.core.collision import CarrierCharge, PlayerImpactFacts, carrier_charge
 from messi.core.constants import (
     DISCIPLINE_NONE,
     DISCIPLINE_RED,
@@ -20,7 +22,7 @@ from messi.core.constants import (
     TEAM_1,
 )
 from messi.core.contact import OUTCOME_FOUL
-from messi.core.contest import SAMPLE_CONTEST, ContestPhysics, ContestResult
+from messi.core.contest import SAMPLE_CONTEST, ContestPhysics, ContestResult, booked_card_scale
 from messi.core.foul import (
     FoulEvent,
     FoulLaw,
@@ -28,13 +30,14 @@ from messi.core.foul import (
     empty_foul_event,
     resolve_contest_foul,
 )
+from messi.core.goalkeeper import held_ball_mask
 from messi.core.numeric import require_float32_representable
 from messi.core.randomness import RandomEvent, event_random_key
 
 
 @dataclass(frozen=True, slots=True)
 class BodyFoulPhysics:
-    """실제 충돌 하나를 foul로 선언하는 bounded design prior."""
+    """Bounded design prior for declaring one actual collision a foul."""
 
     minimum_closing_speed_mps: float = 5.5
     ball_near_distance_m: float = 1.5
@@ -45,9 +48,29 @@ class BodyFoulPhysics:
     ball_far_logit_weight: float = 1.00
     possessed_victim_logit_weight: float = 0.50
     goal_denial_logit_weight: float = 0.50
-    probability_floor: float = 0.003
+    probability_floor: float = 0.0013
     probability_ceiling: float = 0.10
     rare_case_coverage_multiplier: float = 1.15
+    held_goalkeeper_contact_probability: float = 1.0
+    # A ball carrier who runs head-on into an opponent standing in the way commits
+    # a charging foul, below the 5.5 m/s decisive-impact gate. Going round the
+    # opponent (glancing contact) or an opponent stepping in does not qualify.
+    # The probability is fitted to real-match tracking data and has no measurable
+    # speed trend (README "Contact and fouls").
+    carrier_charge_enabled: bool = True
+    carrier_charge_min_closing_speed_mps: float = 1.0
+    carrier_charge_min_heading_alignment: float = 0.8
+    carrier_charge_victim_max_toward_speed_mps: float = 1.0
+    carrier_charge_logit_at_min_speed: float = -3.6
+    carrier_charge_logit_per_mps: float = 0.0
+
+    @property
+    def carrier_charge(self) -> CarrierCharge:
+        return CarrierCharge(
+            min_closing_speed_mps=self.carrier_charge_min_closing_speed_mps,
+            min_heading_alignment=self.carrier_charge_min_heading_alignment,
+            victim_max_toward_speed_mps=self.carrier_charge_victim_max_toward_speed_mps,
+        )
 
     def __post_init__(self) -> None:
         for name in (
@@ -63,25 +86,48 @@ class BodyFoulPhysics:
         ):
             value = require_float32_representable(name, getattr(self, name))
             if value < 0.0:
-                raise ValueError(f"{name}은 0 이상이어야 한다")
+                raise ValueError(f"{name} must be non-negative")
         require_float32_representable("base_logit", self.base_logit)
         for name in ("probability_floor", "probability_ceiling"):
             value = require_float32_representable(name, getattr(self, name))
             if not 0.0 <= value <= 1.0:
-                raise ValueError(f"{name}은 [0, 1] 범위여야 한다")
+                raise ValueError(f"{name} must be in [0, 1]")
         if self.probability_floor > self.probability_ceiling:
-            raise ValueError("probability_floor는 probability_ceiling 이하여야 한다")
+            raise ValueError("probability_floor must not exceed probability_ceiling")
+        held_probability = require_float32_representable(
+            "held_goalkeeper_contact_probability",
+            self.held_goalkeeper_contact_probability,
+        )
+        if not 0.0 <= held_probability <= 1.0:
+            raise ValueError("held_goalkeeper_contact_probability must be in [0, 1]")
+        if not isinstance(self.carrier_charge_enabled, bool):
+            raise TypeError("carrier_charge_enabled must be a bool")
+        for name in (
+            "carrier_charge_min_closing_speed_mps",
+            "carrier_charge_victim_max_toward_speed_mps",
+            "carrier_charge_logit_per_mps",
+        ):
+            if require_float32_representable(name, getattr(self, name)) < 0.0:
+                raise ValueError(f"{name} must be non-negative")
+        heading = require_float32_representable(
+            "carrier_charge_min_heading_alignment", self.carrier_charge_min_heading_alignment
+        )
+        if not 0.0 <= heading <= 1.0:
+            raise ValueError("carrier_charge_min_heading_alignment must be in [0, 1]")
+        require_float32_representable(
+            "carrier_charge_logit_at_min_speed", self.carrier_charge_logit_at_min_speed
+        )
 
 
 class BodyFoulOverride(NamedTuple):
-    """Replay용 occurrence·discipline override. ``SAMPLE_CONTEST``는 sampling이다."""
+    """Occurrence/discipline override for replay. ``SAMPLE_CONTEST`` means sampling."""
 
     occurred: jax.Array
     discipline: jax.Array
 
 
 class BodyFoulRandomDraws(NamedTuple):
-    """Stable substep key에서 미리 생성한 body-foul 확률 draw."""
+    """Body-foul probability draws generated in advance from the stable substep key."""
 
     occurrence: jax.Array
     card: jax.Array
@@ -128,10 +174,10 @@ def resolve_body_impact_foul(
     law: FoulLaw = FoulLaw(),
     apply_resolution: bool = True,
 ) -> BodyFoulResult:
-    """가장 강한 실현 body impact 하나를 판정하고 restart를 원자적으로 적용한다.
+    """Judge the selected body impact and atomically apply its restart.
 
-    충돌 pair 검색이나 collision response는 반복하지 않는다. 명시 override 중 하나라도
-    현재 context와 맞지 않으면 foul·card를 모두 적용하지 않는 fail-closed 결과를 낸다.
+    Pair search and collision response are not repeated here. An override that
+    conflicts with the current context fails closed without a foul or card.
     """
 
     count = state.players.position.shape[0]
@@ -145,13 +191,19 @@ def resolve_body_impact_foul(
     actor_challenges = intent[safe_actor0] == INTENT_CHALLENGE
     victim_challenges = intent[safe_victim0] == INTENT_CHALLENGE
     unique_challenge = actor_challenges != victim_challenges
-    actor_possesses = state.possession.player == provisional_actor
-    victim_possesses = state.possession.player == provisional_victim
-    unique_possession = actor_possesses != victim_possesses
     decisive = jnp.asarray(impact.actor_attribution_decisive, dtype=jnp.bool_)
-    swap = (~decisive) & (
-        (unique_challenge & victim_challenges)
-        | ((~unique_challenge) & unique_possession & actor_possesses)
+    held, held_keeper = held_ball_mask(state, roster)
+    held_pair = held & ((safe_actor0 == held_keeper) | (safe_victim0 == held_keeper))
+    held_opponent = jnp.where(safe_actor0 == held_keeper, safe_victim0, safe_actor0)
+    held_contact_offence = (
+        held_pair
+        & ((decisive & (provisional_actor == held_opponent))
+           | ((~decisive) & (intent[held_opponent] == INTENT_CHALLENGE)))
+    )
+    # A one-sided challenge is stronger evidence of the attempted tackle than
+    # approach speed alone; a fast carrier may be tripped by a slower player.
+    swap = (unique_challenge & victim_challenges) | (
+        held_contact_offence & (provisional_actor == held_keeper)
     )
     actor = jnp.where(swap, provisional_victim, provisional_actor).astype(jnp.int32)
     victim = jnp.where(swap, provisional_actor, provisional_victim).astype(jnp.int32)
@@ -160,7 +212,7 @@ def resolve_body_impact_foul(
     actor_team = roster.team_id[safe_actor].astype(jnp.int32)
     victim_team = roster.team_id[safe_victim].astype(jnp.int32)
     normal0 = jnp.asarray(impact.contact_normal, dtype=state.ball.position.dtype)
-    normal_norm = jnp.linalg.norm(normal0)
+    normal_norm = vec.norm(normal0)
     normal = jnp.where(swap, -normal0, normal0) / jnp.maximum(normal_norm, 1.0e-9)
     contact_xy = jnp.asarray(impact.contact_position, dtype=state.ball.position.dtype)
     closing_speed = jnp.asarray(impact.impact_score, dtype=contact_xy.dtype)
@@ -170,9 +222,25 @@ def resolve_body_impact_foul(
         & jnp.all(jnp.isfinite(normal))
         & jnp.all(jnp.isfinite(contact_xy))
     )
+    charge = (
+        jnp.bool_(config.carrier_charge_enabled)
+        & (~held_pair)
+        & carrier_charge(
+            safe_actor0,
+            safe_victim0,
+            decisive,
+            jnp.asarray(impact.impact_score, dtype=jnp.float32),
+            jnp.asarray(impact.actor_heading_alignment, dtype=jnp.float32),
+            jnp.asarray(impact.victim_toward_speed, dtype=jnp.float32),
+            intent,
+            state.ball.live,
+            state.possession.player,
+            config.carrier_charge,
+        )
+    )
     eligible = (
         impact.occurred
-        & state.ball.live
+        & (state.ball.live | held_contact_offence)
         & (state.restart.kind == RK_NONE)
         & actor_in_range
         & victim_in_range
@@ -183,16 +251,26 @@ def resolve_body_impact_foul(
         & ((victim_team == TEAM_0) | (victim_team == TEAM_1))
         & finite
         & (normal_norm > 1.0e-9)
-        & (closing_speed > config.minimum_closing_speed_mps)
-        & (decisive | unique_challenge | unique_possession)
+        & (
+            (
+                state.ball.live
+                & (closing_speed > 0.0)
+                & (
+                    unique_challenge
+                    | (decisive & (closing_speed > config.minimum_closing_speed_mps))
+                    | charge
+                )
+            )
+            | (held_contact_offence & (closing_speed > 0.0))
+        )
     )
 
     victim_forward = state.players.body_forward[safe_victim]
-    behind = jnp.clip(jnp.dot(normal, victim_forward), 0.0, 1.0)
-    lateral = 1.0 - jnp.abs(jnp.dot(normal, victim_forward))
+    behind = jnp.clip(vec.dot(normal, victim_forward), 0.0, 1.0)
+    lateral = 1.0 - jnp.abs(vec.dot(normal, victim_forward))
     shoulder = jnp.clip(impact.velocity_alignment, 0.0, 1.0) * lateral
     ball_far = (
-        jnp.linalg.norm(state.ball.position[:2] - contact_xy)
+        vec.norm(state.ball.position[:2] - contact_xy)
         > config.ball_near_distance_m
     ).astype(contact_xy.dtype)
     possessed_victim = (state.possession.player == victim).astype(contact_xy.dtype)
@@ -200,7 +278,7 @@ def resolve_body_impact_foul(
         [state.attack_direction[jnp.clip(victim_team, TEAM_0, TEAM_1)], 0.0],
         dtype=contact_xy.dtype,
     )
-    goal_denial = possessed_victim * jnp.clip(-jnp.dot(normal, victim_attack), 0.0, 1.0)
+    goal_denial = possessed_victim * jnp.clip(-vec.dot(normal, victim_attack), 0.0, 1.0)
     logit = (
         config.base_logit
         + config.closing_speed_logit_weight_per_mps
@@ -211,17 +289,30 @@ def resolve_body_impact_foul(
         + config.possessed_victim_logit_weight * possessed_victim
         + config.goal_denial_logit_weight * goal_denial
     )
+    # Add the rare-contact baseline instead of clamping to it, so impact speed
+    # still changes the foul probability at ordinary match speeds.
+    base_probability = jnp.clip(
+        jnp.minimum(
+            config.probability_floor + jax.nn.sigmoid(logit),
+            config.probability_ceiling,
+        )
+        * config.rare_case_coverage_multiplier,
+        0.0,
+        1.0,
+    )
+    charge_probability = jax.nn.sigmoid(
+        config.carrier_charge_logit_at_min_speed
+        + config.carrier_charge_logit_per_mps
+        * jnp.maximum(closing_speed - config.carrier_charge_min_closing_speed_mps, 0.0)
+    )
     probability = jnp.where(
         eligible,
-        jnp.clip(
-            jnp.clip(
-                jax.nn.sigmoid(logit),
-                config.probability_floor,
-                config.probability_ceiling,
-            )
-            * config.rare_case_coverage_multiplier,
-            0.0,
-            1.0,
+        jnp.where(
+            held_contact_offence,
+            config.held_goalkeeper_contact_probability,
+            jnp.where(
+                charge, jnp.maximum(charge_probability, base_probability), base_probability
+            ),
         ),
         0.0,
     ).astype(jnp.float32)
@@ -235,7 +326,7 @@ def resolve_body_impact_foul(
         * (0.75 + 0.5 * jnp.clip(regulation_elapsed_fraction, 0.0, 1.0)),
         0.0,
         1.0,
-    )
+    ) * booked_card_scale(state, safe_actor, discipline_config)
     carded = card_draw < card_probability
     red = carded & (
         colour_draw < discipline_config.direct_red_given_card_probability
@@ -309,6 +400,12 @@ def resolve_body_impact_foul(
         foul_victim=jnp.where(occurred, victim, NO_PLAYER).astype(jnp.int32),
         offence_position=contact_xy,
         override_valid=override_valid,
+        challenge_resolved=jnp.zeros(
+            state.players.position.shape[0], dtype=jnp.bool_
+        ),
+        duel_lock_substeps=jnp.zeros(state.players.position.shape[0], dtype=jnp.int32),
+        aerial_duel=jnp.bool_(False),
+        ground_duel=jnp.bool_(False),
     )
     if apply_resolution:
         resolution: FoulResolution = resolve_contest_foul(
@@ -325,10 +422,10 @@ def resolve_body_impact_foul(
     direct_red = resolution.event.occurred & (discipline == DISCIPLINE_RED)
     second_yellow = yellow & (state.players.yellow_cards[safe_actor] >= 1)
     players = resolution.state.players._replace(
-        yellow_cards=resolution.state.players.yellow_cards.at[safe_actor].add(
+        yellow_cards=add_at(resolution.state.players.yellow_cards, safe_actor, 
             yellow.astype(jnp.int32)
         ),
-        sent_off=resolution.state.players.sent_off.at[safe_actor].set(
+        sent_off=set_at(resolution.state.players.sent_off, safe_actor, 
             resolution.state.players.sent_off[safe_actor]
             | direct_red
             | second_yellow

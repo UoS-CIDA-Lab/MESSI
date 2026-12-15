@@ -1,4 +1,4 @@
-"""고정 player slot의 roster 교체 세대를 host에서 추적한다."""
+"""Track roster replacement generations of fixed player slots on the host."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ class PlayerGenerationTracker:
             or team.shape != self._team.shape
             or is_goalkeeper.shape != self._is_goalkeeper.shape
         ):
-            raise ValueError("roster player축은 recording 중 바뀔 수 없다")
+            raise ValueError("roster player axis cannot change during recording")
         changed = (
             (player_id != self._player_id)
             | (team != self._team)
@@ -71,7 +71,7 @@ def build_player_action_credit(
     spatial_by_generation: dict[tuple[int, int], dict[str, object]] | None = None,
     goal_line_x: float = 52.5,
 ) -> tuple[dict[str, object], ...]:
-    """Causal action과 이동거리를 해당 slot generation에 귀속한다."""
+    """Attribute causal actions and distance covered to the matching slot generation."""
 
     distances = {} if distance_by_generation_m is None else distance_by_generation_m
     spatial = {} if spatial_by_generation is None else spatial_by_generation

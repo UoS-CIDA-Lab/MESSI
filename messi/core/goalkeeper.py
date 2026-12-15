@@ -1,4 +1,4 @@
-"""goalkeeper catch 이후 held-ball constraint, release와 8초 위반."""
+"""Held-ball constraint after a goalkeeper catch, release, and the 8-second offence."""
 
 import numbers
 from dataclasses import dataclass
@@ -7,8 +7,9 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
+from messi.core import vec
 from messi.core.action import INTENT_PASS, INTENT_SHOOT
-from messi.core.ball import BallPhysics
+from messi.core.ball import BallPhysics, ground_impact_velocity_delta
 from messi.core.constants import (
     NO_PLAYER,
     NO_TEAM,
@@ -39,7 +40,7 @@ from messi.core.timebase import DEFAULT_TIMEBASE, MAX_INT32_TICKS, Timebase
 
 @dataclass(frozen=True, slots=True)
 class GoalkeeperHoldingPhysics:
-    """IFAB Law 12 goalkeeper hand-control 제한."""
+    """IFAB Law 12 limit on goalkeeper hand control."""
 
     hand_control_limit_s: float = 8.0
 
@@ -48,7 +49,7 @@ class GoalkeeperHoldingPhysics:
             "hand_control_limit_s", self.hand_control_limit_s
         )
         if not 1.0 <= value <= 20.0:
-            raise ValueError("hand_control_limit_s는 [1, 20]초 범위여야 한다")
+            raise ValueError("hand_control_limit_s must be in [1, 20] s")
 
 
 _DEFAULT_HOLDING = GoalkeeperHoldingPhysics()
@@ -92,7 +93,7 @@ def holding_limit_control_ticks(
     timebase: Timebase = DEFAULT_TIMEBASE,
     config: GoalkeeperHoldingPhysics = _DEFAULT_HOLDING,
 ) -> int:
-    """SI 제한을 graph 밖에서 고정 control tick 수로 변환한다."""
+    """Convert the SI limit into a fixed control tick count outside the graph."""
 
     return timebase.control_steps_for(
         config.hand_control_limit_s,
@@ -102,10 +103,10 @@ def holding_limit_control_ticks(
 
 
 def held_ball_mask(state, roster) -> tuple[jax.Array, jax.Array]:
-    """Authoritative goalkeeper hand possession과 안전한 owner index를 반환한다.
+    """Return authoritative goalkeeper hand possession and a safe owner index.
 
-    Dead ball과 ``OUTCOME_CATCH``만으로는 충분하지 않다. 현재 possession owner가
-    실제 hand catch actor·team과 일치해야만 held-ball constraint를 활성화한다.
+    A dead ball with ``OUTCOME_CATCH`` is not enough: the held-ball constraint is active
+    only when the current possession owner matches the actual hand-catch actor and team.
     """
 
     count = state.players.position.shape[0]
@@ -126,14 +127,14 @@ def held_ball_mask(state, roster) -> tuple[jax.Array, jax.Array]:
 
 
 def goalkeeper_hand_restricted_mask(state, roster) -> jax.Array:
-    """Backpass, direct throw-in과 own hand-release의 goalkeeper hand 제한."""
+    """Goalkeeper hand restriction after a back-pass, a direct throw-in or the keeper's own hand release."""
 
     count = state.players.position.shape[0]
     indices = jnp.arange(count, dtype=jnp.int32)
     release = state.restart_release
-    # Law 12 restriction은 공이 다른 선수에게 닿을 때까지 유지된다. 같은
-    # goalkeeper의 foot/body touch로 ``untouched``가 내려가도 hand 재접촉은
-    # 합법화되지 않으므로 release lifecycle의 ``active``를 authoritative gate로 쓴다.
+    # The Law 12 restriction lasts until the ball touches another player. A foot/body
+    # touch by the same goalkeeper clears ``untouched`` but does not legalise a second hand
+    # contact, so the release lifecycle's ``active`` is the authoritative gate.
     release_valid = release.active & (
         (release.team == TEAM_0) | (release.team == TEAM_1)
     )
@@ -166,8 +167,10 @@ def goalkeeper_hand_allowed_mask(
     *,
     penalty_area_length_m: float = 16.5,
     penalty_area_half_width_m: float = 20.16,
+    ball_radius_m: float = 0.11,
+    goal_width_m: float = 7.32,
 ) -> jax.Array:
-    """현재 substep state에서 합법적인 goalkeeper hand-contact mask를 계산한다."""
+    """Compute the mask of legal goalkeeper hand contacts for the current substep state."""
 
     extent = jnp.asarray(field_half_extent, dtype=state.players.position.dtype)
     direction = state.attack_direction[roster.team_id]
@@ -176,9 +179,17 @@ def goalkeeper_hand_allowed_mask(
         own_goal_depth <= penalty_area_length_m
     ) & (jnp.abs(state.players.position[:, 1]) <= penalty_area_half_width_m)
     ball_own_goal_depth = extent[0] + direction * state.ball.position[0]
-    ball_in_own_penalty_area = (ball_own_goal_depth >= 0.0) & (
+    ball_inside_area = (ball_own_goal_depth >= 0.0) & (
         ball_own_goal_depth <= penalty_area_length_m
     ) & (jnp.abs(state.ball.position[1]) <= penalty_area_half_width_m)
+    # The ball stays live until its whole sphere crosses the goal line. A
+    # goalkeeper standing inside the area may still catch it in that final band.
+    ball_in_live_goal_band = (
+        (ball_own_goal_depth >= -ball_radius_m)
+        & (ball_own_goal_depth < 0.0)
+        & (jnp.abs(state.ball.position[1]) <= 0.5 * goal_width_m - ball_radius_m)
+    )
+    ball_in_own_penalty_area = ball_inside_area | ball_in_live_goal_band
     return (
         state.players.active
         & roster.is_goalkeeper
@@ -189,7 +200,7 @@ def goalkeeper_hand_allowed_mask(
 
 
 def _rolling_stop_distance(speed, physics: BallPhysics):
-    """Configured piecewise rolling deceleration의 직선 정지거리."""
+    """Straight-line stopping distance under the configured piecewise rolling deceleration."""
 
     dtype = speed.dtype
     query = jnp.maximum(speed, 0.0)
@@ -235,10 +246,10 @@ def _supported_ground_path_length(
     ball: BallGeometry,
     physics: BallPhysics,
 ) -> jax.Array:
-    """현재 ground integrator와 같은 slip-to-roll 뒤의 직선 정지거리."""
+    """Straight-line stopping distance after slip-to-roll, as in the ground integrator."""
 
     dtype = horizontal_velocity.dtype
-    speed = jnp.linalg.norm(horizontal_velocity)
+    speed = vec.norm(horizontal_velocity)
     direction = horizontal_velocity / jnp.maximum(speed, 1.0e-9)
     surface_velocity = jnp.asarray((-spin[1], spin[0]), dtype=dtype) * jnp.asarray(
         ball.radius_m, dtype=dtype
@@ -252,19 +263,29 @@ def _supported_ground_path_length(
         ),
         1.0e-9,
     )
-    slip_time = jnp.linalg.norm(sticking_delta) / friction_acceleration
+    slip_time = vec.norm(sticking_delta) / friction_acceleration
     slip_displacement = (horizontal_velocity + 0.5 * sticking_delta) * slip_time
     compatible_velocity = horizontal_velocity + sticking_delta
-    compatible_speed = jnp.linalg.norm(compatible_velocity)
+    compatible_speed = vec.norm(compatible_velocity)
     rolling_direction_fraction = jnp.maximum(
-        jnp.dot(compatible_velocity, direction)
+        vec.dot(compatible_velocity, direction)
         / jnp.maximum(compatible_speed, 1.0e-9),
         0.0,
     )
-    return jnp.maximum(jnp.dot(slip_displacement, direction), 0.0) + (
+    slip_then_roll = jnp.maximum(vec.dot(slip_displacement, direction), 0.0) + (
         _rolling_stop_distance(compatible_speed, physics)
         * rolling_direction_fraction
     )
+    # The integrator never lets a ball on the turf slow by less than the turf
+    # deceleration D(v), skidding or rolling, so the pure-D stopping distance
+    # from the current speed is also an upper bound.
+    return jnp.minimum(slip_then_roll, _rolling_stop_distance(speed, physics))
+
+
+# The first bounces are resolved one by one; the later, shorter hops keep their
+# speed. Resolving 3 instead of all bounces loosens the bound only slightly on
+# lobbed balls while keeping the loop short.
+_RESOLVED_BOUNCES = 3
 
 
 def _conservative_path_length(
@@ -275,10 +296,15 @@ def _conservative_path_length(
     ball: BallGeometry,
     physics: BallPhysics,
 ) -> jax.Array:
-    """Slide, bounded bounce와 rolling을 포함한 O(1) unopposed 경로 상한."""
+    """Upper bound on the unopposed path length, including slide, bounce and rolling.
+
+    Each turf bounce is resolved with the same Coulomb impulse as the integrator. Air drag,
+    Magnus curve and in-flight spin decay are ignored. Bounces after the first
+    ``_RESOLVED_BOUNCES`` are assumed to lose no speed.
+    """
 
     dtype = velocity.dtype
-    horizontal_speed = jnp.linalg.norm(velocity[:2])
+    horizontal_speed = vec.norm(velocity[:2])
     gravity = jnp.maximum(jnp.asarray(physics.gravity_mps2, dtype=dtype), 1.0e-9)
     height = jnp.maximum(position[2] - ball.radius_m, 0.0)
     vertical = velocity[2]
@@ -287,39 +313,55 @@ def _conservative_path_length(
     )
     first_flight = jnp.maximum((vertical + impact_speed) / gravity, 0.0)
     restitution = jnp.clip(jnp.asarray(physics.restitution, dtype=dtype), 0.0, 1.0)
-    horizontal_keep = jnp.clip(
-        jnp.asarray(physics.bounce_horizontal_retention, dtype=dtype), 0.0, 1.0
-    )
     settle_speed = jnp.maximum(
         jnp.asarray(physics.ground_settle_speed_mps, dtype=dtype), 1.0e-9
     )
-    can_bounce = (impact_speed > settle_speed) & (restitution > 1.0e-9)
+
+    bounce_velocity = velocity[:2]
+    bounce_spin = spin
+    falling = impact_speed
+    airborne_path = horizontal_speed * first_flight
+    for _ in range(_RESOLVED_BOUNCES):
+        bouncing = (falling > settle_speed) & (restitution > 1.0e-9)
+        outgoing = jnp.where(bouncing, restitution * falling, 0.0)
+        velocity_delta, spin_delta = ground_impact_velocity_delta(
+            bounce_velocity,
+            bounce_spin,
+            falling + outgoing,
+            geometry=ball,
+            physics=physics,
+        )
+        bounce_velocity = bounce_velocity + velocity_delta
+        bounce_spin = bounce_spin.at[:2].add(spin_delta)
+        airborne_path = airborne_path + vec.norm(bounce_velocity) * (
+            2.0 * outgoing / gravity
+        )
+        falling = outgoing
+
     safe_restitution = jnp.clip(restitution, 1.0e-9, 1.0 - 1.0e-9)
-    bounce_count = jnp.maximum(
+    remaining = jnp.maximum(
         jnp.where(
-            can_bounce,
+            falling > settle_speed,
             jnp.ceil(
-                jnp.log(settle_speed / jnp.maximum(impact_speed, 1.0e-9))
+                jnp.log(settle_speed / jnp.maximum(falling, 1.0e-9))
                 / jnp.log(safe_restitution)
             ),
             0.0,
         ),
         0.0,
     )
-    ratio = restitution * horizontal_keep
-    ratio_sum = jnp.where(
-        bounce_count > 0.0,
-        ratio
-        * (1.0 - jnp.power(ratio, bounce_count))
-        / jnp.maximum(1.0 - ratio, 1.0e-9),
+    remaining_ratio = jnp.where(
+        remaining > 0.0,
+        restitution
+        * (1.0 - jnp.power(restitution, remaining))
+        / jnp.maximum(1.0 - restitution, 1.0e-9),
         0.0,
     )
-    later_flight = 2.0 * impact_speed / gravity * ratio_sum
-    post_bounce_speed = horizontal_speed * jnp.power(
-        horizontal_keep, bounce_count
+    airborne_path = airborne_path + vec.norm(bounce_velocity) * (
+        2.0 * falling / gravity * remaining_ratio
     )
-    airborne_path = horizontal_speed * (first_flight + later_flight) + (
-        _rolling_stop_distance(post_bounce_speed, physics)
+    airborne_path = airborne_path + _supported_ground_path_length(
+        bounce_velocity, bounce_spin, ball=ball, physics=physics
     )
     supported_ground = (height <= 1.0e-6) & (
         jnp.abs(vertical) <= physics.ground_settle_speed_mps
@@ -341,7 +383,7 @@ def targeted_own_goalkeeper_team(
     physics: BallPhysics = _DEFAULT_BALL_PHYSICS,
     contact: ContactPhysics = _DEFAULT_CONTACT,
 ) -> jax.Array:
-    """실제 foot release의 유한 직선 경로가 own goalkeeper reach와 만나는지 판정한다."""
+    """Decide whether the finite straight path of an actual foot release meets the own goalkeeper's reach."""
 
     count = state.players.position.shape[0]
     actor = jnp.asarray(actor, dtype=jnp.int32)
@@ -350,7 +392,7 @@ def targeted_own_goalkeeper_team(
     actor_team = roster.team_id[safe_actor]
     valid_team = (actor_team == TEAM_0) | (actor_team == TEAM_1)
     horizontal = outgoing_velocity[:2]
-    speed = jnp.linalg.norm(horizontal)
+    speed = vec.norm(horizontal)
     direction = horizontal / jnp.maximum(speed, 1.0e-9)
     path_length = _conservative_path_length(
         release_position,
@@ -360,7 +402,7 @@ def targeted_own_goalkeeper_team(
         physics=physics,
     )
     to_keeper = state.players.position - release_position[:2]
-    along = jnp.sum(to_keeper * direction, axis=-1)
+    along = vec.dot(to_keeper, direction)
     closest_along = jnp.clip(along, 0.0, path_length)
     lateral = to_keeper - closest_along[:, None] * direction
     arrival = closest_along / jnp.maximum(speed, 1.0e-9)
@@ -384,7 +426,7 @@ def targeted_own_goalkeeper_team(
             own_keeper
             & (along > 1.0e-6)
             & (along <= path_length)
-            & (jnp.sum(lateral * lateral, axis=-1) <= reachable_radius**2)
+            & (vec.sum_squares(lateral) <= reachable_radius**2)
         )
     )
     return jnp.where(targeted, actor_team, NO_TEAM).astype(jnp.int32)
@@ -399,7 +441,7 @@ def update_backpass_latch(
     physics: BallPhysics = _DEFAULT_BALL_PHYSICS,
     contact_physics: ContactPhysics = _DEFAULT_CONTACT,
 ):
-    """Realized contact로 기존 latch를 clear하고 targeted foot release면 새로 arm한다."""
+    """Clear the existing latch on a realized contact, and arm a new one on a targeted foot release."""
 
     count = state.players.position.shape[0]
     actor = contact.actor
@@ -431,7 +473,7 @@ def update_backpass_latch(
 
 
 def clear_backpass_after_passive_contact(state, roster, actor, occurred):
-    """다른 선수의 passive contact에서 latch를 clear하고 제한된 GK의 body hit은 유지한다."""
+    """Clear the latch on another player's passive contact; keep it on a body hit by the restricted keeper."""
 
     count = state.players.position.shape[0]
     actor = jnp.asarray(actor, dtype=jnp.int32)
@@ -501,7 +543,7 @@ def release_held_ball(
     ball: BallGeometry = _DEFAULT_BALL,
     contact: ContactPhysics = _DEFAULT_CONTACT,
 ) -> HeldBallRelease:
-    """PASS/SHOOT 요청으로 held ball을 원자적으로 방출한다."""
+    """Release the held ball atomically on a PASS/SHOOT request."""
     state = sync_held_ball(state, roster, ball=ball, contact=contact)
     held, keeper = held_ball_mask(state, roster)
     intent = action.requested_intent[keeper]
@@ -523,8 +565,8 @@ def release_held_ball(
     )
     result = ContactResult(
         actor=keeper,
-        # 현재 action schema에는 hand throw가 없다. Held PASS/SHOOT는 실제
-        # actuator와 동일하게 foot release provenance를 남긴다.
+        # The action schema has no hand throw. A held PASS/SHOOT records foot release
+        # provenance, matching the actuator used.
         mechanism=jnp.int32(MECHANISM_FOOT),
         intent=intent.astype(jnp.int32),
         outcome=jnp.int32(OUTCOME_RELEASE),
@@ -544,11 +586,23 @@ def release_held_ball(
         control_ticks=jnp.where(released, 0, state.possession.control_ticks).astype(
             jnp.int32
         ),
+        pressure_owner=jnp.where(
+            released, NO_PLAYER, state.possession.pressure_owner
+        ).astype(jnp.int32),
+        pressure_actor=jnp.where(
+            released, NO_PLAYER, state.possession.pressure_actor
+        ).astype(jnp.int32),
+        pressure_seconds=jnp.where(
+            released, 0.0, state.possession.pressure_seconds
+        ).astype(jnp.float32),
         last_contact=jax.tree.map(
             lambda new, old: jnp.where(released, new, old),
             result,
             state.possession.last_contact,
         ),
+        touch_age_substeps=jnp.where(
+            released, 0, state.possession.touch_age_substeps
+        ).astype(jnp.int32),
     )
     release = RestartReleaseProvenance(
         active=jnp.bool_(True),
@@ -583,15 +637,15 @@ def resolve_goalkeeper_holding_expiry(
     limit_control_ticks: int,
     ball_radius_m: float = 0.11,
 ) -> GoalkeeperHoldingResolution:
-    """8초를 넘겨 계속 보유한 goalkeeper에게 상대 corner를 부여한다."""
+    """Award the opponents a corner when a goalkeeper holds the ball beyond 8 seconds."""
 
     if not isinstance(limit_control_ticks, numbers.Integral) or isinstance(
         limit_control_ticks, bool
     ):
-        raise TypeError("limit_control_ticks는 bool이 아닌 정수여야 한다")
+        raise TypeError("limit_control_ticks must be a non-bool integer")
     limit_control_ticks = int(limit_control_ticks)
     if not 1 <= limit_control_ticks <= MAX_INT32_TICKS:
-        raise ValueError("limit_control_ticks는 positive int32 범위여야 한다")
+        raise ValueError("limit_control_ticks must be in the positive int32 range")
     held, goalkeeper = held_ball_mask(state, roster)
     goalkeeper_team = roster.team_id[goalkeeper]
     valid_team = (goalkeeper_team == TEAM_0) | (goalkeeper_team == TEAM_1)
@@ -612,9 +666,7 @@ def resolve_goalkeeper_holding_expiry(
         dtype=state.ball.position.dtype,
     )
     eligible = state.players.active & (roster.team_id == restart_team)
-    distance_squared = jnp.sum(
-        (state.players.position - corner[:2]) ** 2, axis=-1
-    )
+    distance_squared = vec.sum_squares(state.players.position - corner[:2])
     nearest = jnp.argmin(jnp.where(eligible, distance_squared, jnp.inf))
     taker = jnp.where(jnp.any(eligible), nearest, NO_PLAYER).astype(jnp.int32)
     candidate = state._replace(
@@ -629,6 +681,9 @@ def resolve_goalkeeper_holding_expiry(
             player=jnp.int32(NO_PLAYER),
             previous_team=state.possession.team.astype(jnp.int32),
             control_ticks=jnp.int32(0),
+            pressure_owner=jnp.int32(NO_PLAYER),
+            pressure_actor=jnp.int32(NO_PLAYER),
+            pressure_seconds=jnp.float32(0.0),
         ),
         restart=state.restart._replace(
             kind=jnp.int32(RK_CORNER),

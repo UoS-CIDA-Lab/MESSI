@@ -1,4 +1,4 @@
-"""명시적 offside 종결을 제외한 민감도 분석. Provider-valid 판정이 아니다."""
+"""Sensitivity analysis excluding explicit offside stops. Not a provider-valid judgement."""
 
 from numbers import Integral
 
@@ -17,14 +17,14 @@ _TERMINALS = frozenset(('contact', 'same_actor_retouch', 'boundary', 'goal', 'ca
 def _finish(proxy, counts):
     raw = proxy['release_count']
     if any(isinstance(v, bool) or not isinstance(v, Integral) or v < 0 for v in counts.values()):
-        raise ValueError('rule-stop count는 비음수 정수여야 한다')
+        raise ValueError('rule-stop counts must be non-negative integers')
     offside = sum(counts[k] for k in _COUNTS if k.startswith('offside_'))
     known = counts['metadata_known_count']
     if known > raw or offside + counts['other_rule_stopped_count'] > known:
-        raise ValueError('rule-stop count와 raw release 분모가 일치하지 않는다')
+        raise ValueError('rule-stop counts do not match the raw release denominator')
     remaining = raw - offside
     if proxy['upper_count'] > remaining:
-        raise ValueError('offside 종결을 SOT 분자와 중복 계산할 수 없다')
+        raise ValueError('offside stops cannot be double-counted in the SOT numerator')
     return {
         'basis': 'direct_causal_stopped_offside_sensitivity_not_provider_valid_shots',
         'release_count': raw, **{k: int(counts[k]) for k in _COUNTS},
@@ -40,11 +40,11 @@ def _finish(proxy, counts):
 
 
 def summarize_shot_rule_stops(rows, *, goal_line_x=52.5):
-    """이미 near-goal로 선택된 causal rows만 받는다. Missing timing은 제외를 막지 않는다.
+    """Accept only causal rows already selected as near-goal. Missing timing does not block exclusion.
 
-    outcome=stopped와 terminal_kind=offside의 동시 증거만 제외한다. Terminal 정보가
-    누락/불일치하면 unknown이며 임의로 제외하지 않는다. Late offside의 관여 actor나
-    provider 취소 여부는 추정하지 않는다.
+    Only rows with both outcome=stopped and terminal_kind=offside are excluded. Missing or
+    inconsistent terminal information is unknown and is never excluded arbitrarily. The actor
+    involved in a late offside and whether the provider would cancel it are not estimated.
     """
     counts = dict.fromkeys(_COUNTS, 0)
     raw = {k: 0 for k in SHOT_OUTCOMES}
@@ -77,9 +77,9 @@ def normalize_shot_rule_stops(value, proxy, *, stopped_count=None):
     counts = dict.fromkeys(_COUNTS, 0) if value is None else {key: value[key] for key in _COUNTS}
     expected = _finish(proxy, counts)
     if stopped_count is not None and expected['offside_linked_count'] + expected['other_rule_stopped_count'] > stopped_count:
-        raise ValueError('직접 rule-stop 분자가 raw stopped outcome보다 많다')
+        raise ValueError('direct rule-stop numerator exceeds the raw stopped outcomes')
     if value is not None and value != expected:
-        raise ValueError('rule-stop summary의 파생 값과 raw proxy가 일치하지 않는다')
+        raise ValueError('rule-stop summary derived values do not match the raw proxy')
     return expected
 
 

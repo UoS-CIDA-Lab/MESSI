@@ -1,4 +1,4 @@
-"""Goalkeeper contact의 Law 11 deliberate-save 분류용 O(1) 기하."""
+"""O(1) geometry for classifying goalkeeper contacts as Law 11 deliberate saves."""
 
 import jax
 import jax.numpy as jnp
@@ -22,11 +22,11 @@ def is_goal_threat(
     physics: BallPhysics = BallPhysics(),
     frame_physics: GoalFramePhysics = GoalFramePhysics(),
 ) -> jax.Array:
-    """현재 velocity ray가 actor team의 goal을 향하는지 보수적으로 판정한다.
+    """Conservatively decide whether the current velocity ray points at the actor team's goal.
 
-    Drag·Magnus의 미래 적분을 복제하지 않고 scoring plane까지의 직선 운동과 중력만
-    사용한다. 같은 chord가 post/crossbar에 닿는 경우도 deliberate save로 보존한다.
-    FootballWorld ``dynamics/goal_threat.py``의 Law 11 contract를 따른다.
+    Does not replicate the future drag/Magnus integration; uses only straight-line motion and
+    gravity up to the scoring plane. A chord that hits the post/crossbar also counts as a deliberate save.
+    Follows Law 11.
     """
 
     count = state.players.position.shape[0]

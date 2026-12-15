@@ -1,4 +1,4 @@
-"""reset 경계의 fixed-shape 초기 formation profile."""
+"""Fixed-shape initial formation profiles at the reset boundary."""
 
 from __future__ import annotations
 
@@ -120,10 +120,10 @@ def realize_initial_formation(
     formation_id: jax.Array | None = None,
     goalkeeper: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """팀별 formation ID, player role과 team-frame anchor를 반환한다."""
+    """Return per-team formation IDs, player roles and team-frame anchors."""
 
     if players_per_team != STANDARD_PLAYERS_PER_TEAM and formation_id is not None:
-        raise ValueError("formation_id는 players_per_team=11일 때만 지원한다")
+        raise ValueError("formation_id is supported only when players_per_team=11")
 
     if players_per_team == STANDARD_PLAYERS_PER_TEAM:
         if formation_id is not None:
@@ -200,7 +200,7 @@ def formation_positions(
     *,
     field_half_extent: jax.Array = (52.5, 34.0),
 ) -> jax.Array:
-    """표준 pitch team-frame anchor를 요청 pitch의 world-frame 위치로 변환한다."""
+    """Convert standard-pitch team-frame anchors to world-frame positions on the requested pitch."""
 
     anchor_scale = jnp.asarray(
         field_half_extent, dtype=roster.formation_anchor.dtype

@@ -1,4 +1,4 @@
-"""Recording chunk를 고정 크기 공간 점유 통계로 축약한다."""
+"""Reduce recording chunks to fixed-size spatial occupancy statistics."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ class SpatialSummary:
 
 
 class SpatialAccumulator:
-    """Chunk 사이에 fixed histogram만 유지하는 host-side 집계기."""
+    """Host-side aggregator that keeps only fixed histograms between chunks."""
 
     def __init__(
         self,
@@ -43,12 +43,12 @@ class SpatialAccumulator:
         self._team = np.asarray(team_id, dtype=np.int32)
         self._dt = float(control_dt)
         if not np.isfinite(self._dt) or self._dt <= 0.0:
-            raise ValueError("control_dt는 유한한 양수여야 한다")
+            raise ValueError("control_dt must be a finite positive number")
         extent = np.asarray(field_half_extent, dtype=np.float64)
         if extent.shape != (2,) or not np.all(np.isfinite(extent)):
-            raise ValueError("field_half_extent는 유한한 (2,) 값이어야 한다")
+            raise ValueError("field_half_extent must be finite with shape (2,)")
         if np.any(extent <= 0.0):
-            raise ValueError("field_half_extent는 양수여야 한다")
+            raise ValueError("field_half_extent must be positive")
         self._x_edges = np.linspace(
             -extent[0],
             extent[0],
@@ -148,13 +148,13 @@ class SpatialAccumulator:
 
 
 class PlayerSpatialAccumulator:
-    """선수 generation별 위치·점유·동료 간격을 bounded memory로 누적한다."""
+    """Accumulate per-generation player position, occupancy and teammate spacing in bounded memory."""
 
     def __init__(self, team_id, *, control_dt: float) -> None:
         self._team = np.asarray(team_id, dtype=np.int32)
         self._dt = float(control_dt)
         if not np.isfinite(self._dt) or self._dt <= 0.0:
-            raise ValueError("control_dt는 유한한 양수여야 한다")
+            raise ValueError("control_dt must be a finite positive number")
         self._rows: dict[tuple[int, int], dict[str, object]] = {}
 
     def add(self, states, generation=None) -> None:
@@ -162,16 +162,16 @@ class PlayerSpatialAccumulator:
         active = np.asarray(states.players.active, dtype=bool)
         owner = np.asarray(states.possession.player, dtype=np.int32)
         if position.ndim != 3 or position.shape[1:] != (self._team.size, 2):
-            raise ValueError("player position은 (frame, player, 2)여야 한다")
+            raise ValueError("player position must be (frame, player, 2)")
         if active.shape != position.shape[:2] or owner.shape != position.shape[:1]:
-            raise ValueError("player active 또는 possession frame축이 position과 다르다")
+            raise ValueError("player active or possession frame axis differs from position")
         generation = (
             np.zeros(self._team.shape, dtype=np.int32)
             if generation is None
             else np.asarray(generation, dtype=np.int32)
         )
         if generation.shape != self._team.shape:
-            raise ValueError("player generation은 player축과 같아야 한다")
+            raise ValueError("player generation must match the player axis")
 
         finite = np.all(np.isfinite(position), axis=-1)
         valid_active = active & finite
@@ -287,7 +287,7 @@ class PlayerSpatialAccumulator:
 
 
 class TeamShapeAccumulator:
-    """팀별 폭·깊이·중심과 pairwise 간격을 frame 평균으로 누적한다."""
+    """Accumulate per-team width, depth, centre and pairwise spacing as frame averages."""
 
     _DISTANCE_BIN_M = 0.5
     _DISTANCE_MAX_M = 130.0
@@ -367,6 +367,7 @@ class TeamShapeAccumulator:
             )
             pair_sum = np.zeros(position.shape[0], dtype=np.float64)
             pair_count = np.zeros(position.shape[0], dtype=np.int32)
+            pair_distances: list[np.ndarray] = []
             for left in range(slots.size):
                 for right in range(left + 1, slots.size):
                     pair_valid = valid[:, left] & valid[:, right]
@@ -375,14 +376,16 @@ class TeamShapeAccumulator:
                     )
                     pair_sum[pair_valid] += pair_distance
                     pair_count[pair_valid] += 1
-                    row = self._rows[team]
-                    row["pairwise_histogram"] += np.histogram(
-                        pair_distance,
-                        bins=row["pairwise_histogram"].size,
-                        range=(0.0, self._DISTANCE_MAX_M),
-                    )[0]
+                    if pair_distance.size:
+                        pair_distances.append(pair_distance)
             pairwise = pair_sum / np.maximum(pair_count, 1)
             row = self._rows[team]
+            if pair_distances:
+                row["pairwise_histogram"] += np.histogram(
+                    np.concatenate(pair_distances),
+                    bins=row["pairwise_histogram"].size,
+                    range=(0.0, self._DISTANCE_MAX_M),
+                )[0]
             row["frames"] += int(np.count_nonzero(selected))
             row["width_sum"] += float(np.sum(width[selected]))
             row["depth_sum"] += float(np.sum(depth[selected]))

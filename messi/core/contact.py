@@ -1,4 +1,4 @@
-"""compact contact semantics, shared geometry와 bounded foot actuator."""
+"""Compact contact semantics, shared geometry and the bounded foot actuator."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
+from messi.core import vec
 from messi.core.action import (
     INTENT_CHALLENGE,
     INTENT_CONTROL,
@@ -19,6 +20,13 @@ from messi.core.action import (
 )
 from messi.core.constants import NO_PLAYER, RK_NONE
 from messi.core.geometry import BallGeometry
+from messi.core.impact import (
+    DEFAULT_BODY_IMPACT,
+    SEGMENT_FOOT,
+    BodyImpact,
+    segment_coefficients,
+    strike,
+)
 from messi.core.numeric import require_float32_representable
 
 _SAFE_NORM_EPS = 1.0e-18
@@ -62,7 +70,7 @@ LAW11_EFFECT_COUNT = 5
 
 
 class ContactResult(NamedTuple):
-    """possession provenance에 필요한 마지막 realized contact."""
+    """Last realized contact, needed for possession provenance."""
 
     actor: jax.Array
     mechanism: jax.Array
@@ -75,7 +83,7 @@ class ContactResult(NamedTuple):
 
 
 class ContactOccurrence(NamedTuple):
-    """state carry에 넣지 않는 fixed-shape contact event sidecar."""
+    """Fixed-shape contact event sidecar, kept out of the state carry."""
 
     occurred: jax.Array
     actor: jax.Array
@@ -86,7 +94,7 @@ class ContactOccurrence(NamedTuple):
 
 
 class PhysicsAction(NamedTuple):
-    """control frame에서 한 번 decode해 모든 physics substep이 공유하는 action."""
+    """Action decoded once per control frame and shared by all physics substeps."""
 
     contact: jax.Array
     desired_velocity: jax.Array
@@ -100,7 +108,7 @@ class PhysicsAction(NamedTuple):
 
 
 class ContactGeometry(NamedTuple):
-    """한 substep에서 eligibility와 이후 contest가 공유하는 player축 geometry."""
+    """Per-player geometry shared by eligibility and the later contest within one substep."""
 
     possible: jax.Array
     requested_intent: jax.Array
@@ -112,10 +120,23 @@ class ContactGeometry(NamedTuple):
     distance: jax.Array
     horizontal_extension: jax.Array
     verified_carrier: jax.Array
+    # Aerial duel (contest step): players whose contact is possible now at chest or head height
+    # (no hand, no challenge), players who are ready for an ordinary contact and will reach the
+    # ball at chest/head height within the duel window (straight-line relative motion, ballistic
+    # height), and every player's predicted closest horizontal approach within that window.
+    # Both masks are empty when the window is 0.
+    aerial_candidate: jax.Array | None = None
+    aerial_pending: jax.Array | None = None
+    aerial_closest_m: jax.Array | None = None
+    # Ground duel: the same at foot height (ball at most pelvis height when the player arrives),
+    # with its own window.
+    ground_candidate: jax.Array | None = None
+    ground_pending: jax.Array | None = None
+    ground_closest_m: jax.Array | None = None
 
 
 class FootActuation(NamedTuple):
-    """선택된 foot contact가 만든 ball state와 적용된 impulse 정보."""
+    """Ball state produced by the selected foot contact, and the applied impulse."""
 
     ball: object
     applied: jax.Array
@@ -128,22 +149,31 @@ class FootActuation(NamedTuple):
 
 @dataclass(frozen=True, slots=True)
 class ContactPhysics:
-    """open-play reach와 foot actuator의 bounded 고정 계수."""
+    """Bounded fixed coefficients of open-play reach and the foot actuator."""
 
     carry_radius_m: float = 1.1
     challenge_radius_m: float = 1.4
     goalkeeper_radius_m: float = 2.0
     goalkeeper_standing_radius_m: float = 1.1
+    # Hand reach on a loose ball or shot grows with the time t since the ball
+    # was last touched: R(t) = clip(a + b ln t, ready, max). a + b ln t is the
+    # 50% keeper-touch contour of shots on target in public event data, by the ball
+    # path's offset from the keeper's position at the shot.
+    # ready = 0.5 m: hands already in position. Capped at 3.0 m, the lateral reach of
+    # elite keepers in about 1.0 s (Ibrahim et al. 2019); longer reach comes from
+    # keeper re-positioning, which the simulator models as player movement.
+    # A CHALLENGE on a carrier keeps goalkeeper_radius_m.
+    goalkeeper_reach_log_intercept_m: float = 3.39
+    goalkeeper_reach_log_slope_m: float = 1.25
+    goalkeeper_ready_reach_m: float = 0.5
+    goalkeeper_dive_reach_max_m: float = 3.0
     pelvis_height_factor: float = 0.55
     torso_top_height_factor: float = 0.85
     block_speed_limit_mps: float = 31.0
     height_speed_penalty_mps_per_m: float = 3.5
 
-    # "The influence of speed of approach and accuracy constraint on the
-    # maximal speed of the ball in soccer kicking"은 28.60--34.48 m/s를,
-    # "Role of Vertical Jumps and Anthropometric Variables in Maximal Kicking
-    # Ball Velocities in Elite Soccer Players"는 최대 34.5 m/s를 보고했다.
-    # 34.76 m/s는 관측 최대에 작은 수치 여유를 둔 design envelope다.
+    # Published maximal kick speeds reach about 34.5 m/s; 34.76 m/s is a design
+    # envelope with a small numeric margin above the observed maximum.
     kick_speed_max_mps: float = 34.76
     throw_speed_max_mps: float = 21.5
     restart_min_ball_speed_mps: float = 0.5
@@ -153,9 +183,11 @@ class ContactPhysics:
     ground_launch_down_max_radians: float = 0.21
     ground_launch_down_reference_height_m: float = 1.0
 
-    # "The effect of surface geometry on soccer ball trajectories"에서 관측한
-    # high-spin launch 영역을 감싸는 rounded design envelope다.
+    # Rounded envelope over the per-ball mean spin of professional curling free kicks
+    # (Barber & Carré 2010).
     spin_max_radps: float = 150.0
+    # Ball-body collision coefficients shared by every touch (``impact.py``).
+    impact: BodyImpact = DEFAULT_BODY_IMPACT
 
     def __post_init__(self) -> None:
         limits = {
@@ -163,6 +195,10 @@ class ContactPhysics:
             "challenge_radius_m": (0.1, 2.5),
             "goalkeeper_radius_m": (0.1, 3.0),
             "goalkeeper_standing_radius_m": (0.1, 2.0),
+            "goalkeeper_dive_reach_max_m": (0.1, 4.0),
+            "goalkeeper_ready_reach_m": (0.0, 2.0),
+            "goalkeeper_reach_log_intercept_m": (0.0, 6.0),
+            "goalkeeper_reach_log_slope_m": (0.0, 4.0),
             "pelvis_height_factor": (0.1, 1.0),
             "torso_top_height_factor": (0.1, 1.0),
             "block_speed_limit_mps": (1.0, 40.0),
@@ -180,32 +216,38 @@ class ContactPhysics:
         for name, (lower, upper) in limits.items():
             value = require_float32_representable(name, getattr(self, name))
             if not lower <= value <= upper:
-                raise ValueError(f"{name}은 [{lower}, {upper}] 범위여야 한다")
+                raise ValueError(f"{name} must be in [{lower}, {upper}]")
         if self.challenge_radius_m < self.carry_radius_m:
-            raise ValueError("challenge_radius_m은 carry_radius_m 이상이어야 한다")
+            raise ValueError("challenge_radius_m must be at least carry_radius_m")
+        if self.goalkeeper_ready_reach_m > self.goalkeeper_dive_reach_max_m:
+            raise ValueError(
+                "goalkeeper_ready_reach_m must not exceed goalkeeper_dive_reach_max_m"
+            )
         if self.goalkeeper_radius_m < self.goalkeeper_standing_radius_m:
             raise ValueError(
-                "goalkeeper_radius_m은 goalkeeper_standing_radius_m 이상이어야 한다"
+                "goalkeeper_radius_m must be at least goalkeeper_standing_radius_m"
             )
         if self.torso_top_height_factor < self.pelvis_height_factor:
             raise ValueError(
-                "torso_top_height_factor는 pelvis_height_factor 이상이어야 한다"
+                "torso_top_height_factor must be at least pelvis_height_factor"
             )
         if self.ground_launch_down_max_radians > self.launch_max_radians:
             raise ValueError(
-                "ground_launch_down_max_radians는 launch_max_radians 이하여야 한다"
+                "ground_launch_down_max_radians must not exceed launch_max_radians"
             )
         if self.restart_min_ball_speed_mps > min(
             self.kick_speed_max_mps, self.throw_speed_max_mps
         ):
             raise ValueError(
-                "restart_min_ball_speed_mps는 kick_speed_max_mps와 "
-                "throw_speed_max_mps 이하여야 한다"
+                "restart_min_ball_speed_mps must not exceed kick_speed_max_mps "
+                "or throw_speed_max_mps"
             )
 
 
 _DEFAULT_BALL_GEOMETRY = BallGeometry()
 _DEFAULT_CONTACT_PHYSICS = ContactPhysics()
+# BallPhysics.mass_kg default; ball.py imports state.py which imports this module.
+_DEFAULT_BALL_MASS_KG = 0.424
 
 
 def decode_physics_action(
@@ -214,10 +256,10 @@ def decode_physics_action(
     attack_direction: jax.Array,
     body_forward: jax.Array,
 ) -> PhysicsAction:
-    """state-invariant action 변환을 control frame마다 정확히 한 번 수행한다."""
+    """Perform the state-invariant action conversion exactly once per control frame."""
 
     if not isinstance(action, IntentAction):
-        raise TypeError("action은 IntentAction이어야 한다")
+        raise TypeError("action must be an IntentAction")
     decoded = action.decode()
     team_direction = jnp.asarray(attack_direction, dtype=jnp.float32)[roster.team_id]
     team_to_world = jnp.stack(
@@ -245,7 +287,7 @@ def decode_physics_action(
         jnp.where(move_aim_valid[..., None], move_direction, body_forward),
     )
     spin = jnp.clip(jnp.asarray(decoded.spin, dtype=jnp.float32), -1.0, 1.0)
-    spin_norm = jnp.sqrt(jnp.sum(spin * spin, axis=-1) + _SAFE_NORM_EPS)
+    spin_norm = jnp.sqrt(vec.sum_squares(spin) + _SAFE_NORM_EPS)
     spin = spin / jnp.maximum(1.0, spin_norm)[..., None]
     return PhysicsAction(
         contact=decoded.contact,
@@ -263,7 +305,7 @@ def decode_physics_action(
 def verified_controlled_carrier(
     state, roster, config: ContactPhysics, radius: float
 ) -> jax.Array:
-    """저장된 possession actor가 strict carry 또는 exit hysteresis를 유지하는지 판정한다."""
+    """Decide whether the stored possession actor still holds strict carry or the exit hysteresis."""
 
     player_count = state.players.position.shape[0]
     carrier = state.possession.player
@@ -272,7 +314,7 @@ def verified_controlled_carrier(
     )
     safe = jnp.clip(carrier, 0, player_count - 1)
     delta = state.ball.position[:2] - state.players.position[safe]
-    distance_squared = jnp.sum(delta * delta)
+    distance_squared = vec.sum_squares(delta)
     retained_chest = (
         valid
         & (state.possession.last_contact.actor == safe)
@@ -295,10 +337,10 @@ def verified_controlled_carrier(
     strict_controls = common & (
         distance_squared <= (config.carry_radius_m + radius) ** 2
     )
-    # 이미 저장된 owner가 strict carry를 아주 조금 벗어난 경우에만 attribution을
-    # 안정화한다. 새 owner를 만들지 않고 ordinary contact reach도 넓히지 않는다.
+    # Stabilise attribution only when the stored owner is just outside strict carry. This
+    # never creates a new owner and does not widen ordinary contact reach.
     all_delta = state.ball.position[:2] - state.players.position
-    all_distance_squared = jnp.sum(all_delta * all_delta, axis=-1)
+    all_distance_squared = vec.sum_squares(all_delta)
     indices = jnp.arange(player_count, dtype=jnp.int32)
     nearest_other_squared = jnp.min(
         jnp.where(
@@ -312,7 +354,7 @@ def verified_controlled_carrier(
         dtype=state.ball.position.dtype,
     )
     owner_distance = jnp.sqrt(distance_squared + _SAFE_NORM_EPS)
-    ball_speed_squared = jnp.sum(state.ball.velocity[:2] ** 2)
+    ball_speed_squared = vec.sum_squares(state.ball.velocity[:2])
     hysteresis_controls = (
         common
         & (~strict_controls)
@@ -328,7 +370,7 @@ def verified_controlled_carrier(
 
 
 def fresh_trap_control_grace(state, roster) -> jax.Array:
-    """성공한 trap이 다음 policy decision까지 한 번 관측되도록 보존한다."""
+    """Keep a successful trap so the next policy decision observes it once."""
 
     player_count = state.players.position.shape[0]
     player = state.possession.player
@@ -347,6 +389,27 @@ def fresh_trap_control_grace(state, roster) -> jax.Array:
     )
 
 
+def goalkeeper_hand_reach(
+    touch_age_substeps: jax.Array,
+    *,
+    dt: float,
+    config: ContactPhysics = _DEFAULT_CONTACT_PHYSICS,
+) -> jax.Array:
+    """Horizontal hand reach (m) a keeper has had time to build since the last touch."""
+
+    seconds = jnp.maximum(
+        jnp.asarray(touch_age_substeps, jnp.float32) * jnp.float32(dt), 1.0e-3
+    )
+    reach = jnp.float32(config.goalkeeper_reach_log_intercept_m) + jnp.float32(
+        config.goalkeeper_reach_log_slope_m
+    ) * jnp.log(seconds)
+    return jnp.clip(
+        reach,
+        jnp.float32(config.goalkeeper_ready_reach_m),
+        jnp.float32(config.goalkeeper_dive_reach_max_m),
+    )
+
+
 def evaluate_contact_geometry(
     state,
     roster,
@@ -357,8 +420,12 @@ def evaluate_contact_geometry(
     goalkeeper_hand_restricted: jax.Array = False,
     ball_geometry: BallGeometry = _DEFAULT_BALL_GEOMETRY,
     config: ContactPhysics = _DEFAULT_CONTACT_PHYSICS,
+    dt: float = 1.0 / 80.0,
+    aerial_window_s: float = 0.0,
+    ground_window_s: float = 0.0,
+    gravity_mps2: float = 9.81,
 ) -> ContactGeometry:
-    """현재 substep의 shared geometry를 한 번 계산해 open-play 후보를 반환한다."""
+    """Compute the shared geometry of the current substep once and return open-play candidates."""
 
     player_count = state.players.position.shape[0]
     contact_attempted = jnp.broadcast_to(
@@ -371,7 +438,7 @@ def evaluate_contact_geometry(
         jnp.asarray(goalkeeper_hand_restricted, dtype=jnp.bool_), (player_count,)
     )
     delta_xy = state.ball.position[:2] - state.players.position
-    distance_squared = jnp.sum(delta_xy * delta_xy, axis=-1)
+    distance_squared = vec.sum_squares(delta_xy)
     distance = jnp.sqrt(distance_squared + _SAFE_NORM_EPS)
     radius = ball_geometry.radius_m
     ball_height = state.ball.position[2]
@@ -393,7 +460,8 @@ def evaluate_contact_geometry(
     hand = (
         goalkeeper_hand_allowed
         & roster.is_goalkeeper
-        & ((intent == INTENT_CONTROL) | (intent == INTENT_SHOOT))
+        & ((intent == INTENT_CONTROL) | (intent == INTENT_SHOOT)
+           | (intent == INTENT_CHALLENGE))
     )
     mechanism = jnp.where(hand, MECHANISM_GOALKEEPER_HAND, height_mechanism).astype(
         jnp.int32
@@ -408,9 +476,14 @@ def evaluate_contact_geometry(
         (intent == INTENT_CONTROL) | (intent == INTENT_PASS) | (intent == INTENT_SHOOT)
     )
     intent_allowed = (ordinary_intent & (~opposing_carrier)) | challenge_context
+    hand_radius = jnp.where(
+        challenge_context,
+        jnp.float32(config.goalkeeper_radius_m),
+        goalkeeper_hand_reach(state.possession.touch_age_substeps, dt=dt, config=config),
+    )
     contact_radius = jnp.where(
         hand,
-        config.goalkeeper_radius_m,
+        hand_radius,
         jnp.where(challenge_context, config.challenge_radius_m, config.carry_radius_m),
     )
     horizontal_reach = distance_squared <= (contact_radius + radius) ** 2
@@ -428,7 +501,7 @@ def evaluate_contact_geometry(
         ),
     )
     horizontal_ball_speed = jnp.sqrt(
-        jnp.sum(state.ball.velocity[:2] * state.ball.velocity[:2]) + _SAFE_NORM_EPS
+        vec.sum_squares(state.ball.velocity[:2]) + _SAFE_NORM_EPS
     )
     foot_speed_allowed = (
         horizontal_ball_speed + config.height_speed_penalty_mps_per_m * ball_height
@@ -441,9 +514,9 @@ def evaluate_contact_geometry(
         & (state.players.aerial_recovery_substeps <= 0)
         & (state.players.possession_loss_lock_substeps <= 0)
     )
-    # CONTROL/SHOOT는 hand intent가 아니다. 제한된 goalkeeper도 foot/chest/head로
-    # 합법적으로 처리할 수 있으면 그 경로를 유지하고, goalkeeper hand reach만이
-    # 접촉을 가능하게 하는 geometry에서만 hand offence attempt로 해석한다.
+    # CONTROL/SHOOT is not a hand intent. A restricted goalkeeper who can play the ball
+    # legally with foot/chest/head keeps that path; it counts as a hand-offence attempt only
+    # in geometry where only the goalkeeper hand reach makes contact possible.
     ordinary_contact_possible = (
         intent_allowed
         & horizontal_reach
@@ -474,7 +547,70 @@ def evaluate_contact_geometry(
         & speed_allowed
         & recovery_ready
     )
+    # Aerial duel geometry. A pending player requested an ordinary contact, is ready, and the ball
+    # (straight horizontal path, ballistic height) passes within his carry reach at chest or head
+    # height within the window; his own velocity is held constant.
+    aerial_candidate = (
+        possible & (~hand) & (~challenge_context)
+        & ((mechanism == MECHANISM_HEAD) | (mechanism == MECHANISM_CHEST))
+    )
+    relative_velocity = state.ball.velocity[None, :2] - state.players.velocity
+    relative_speed_squared = vec.sum_squares(relative_velocity)
+
+    def closest_within(window):
+        """Closest horizontal approach within the window and the ball height at that moment."""
+        closest_time = jnp.clip(
+            -vec.dot(delta_xy, relative_velocity)
+            / jnp.maximum(relative_speed_squared, _DIV_EPS),
+            0.0,
+            window,
+        )
+        offset = delta_xy + relative_velocity * closest_time[:, None]
+        closest = jnp.sqrt(vec.sum_squares(offset) + _SAFE_NORM_EPS)
+        height = (
+            ball_height
+            + state.ball.velocity[2] * closest_time
+            - 0.5 * jnp.float32(gravity_mps2) * closest_time * closest_time
+        )
+        return closest, height
+
+    window = jnp.float32(aerial_window_s)
+    aerial_closest, closest_height = closest_within(window)
+    aerial_ready = (
+        state.ball.live
+        & state.players.active
+        & action.contact
+        & (~contact_attempted)
+        & ordinary_intent
+        & (~opposing_carrier)
+        & (~hand)
+        & recovery_ready
+    )
+    aerial_pending = (
+        (window > 0.0)
+        & aerial_ready
+        & (~possible)
+        & (aerial_closest <= config.carry_radius_m + radius)
+        & (closest_height >= pelvis - radius)
+        & (closest_height <= roster.reach_height + radius)
+    )
+    ground_candidate = possible & (~hand) & (~challenge_context) & (mechanism == MECHANISM_FOOT)
+    ground_window = jnp.float32(ground_window_s)
+    ground_closest, ground_height = closest_within(ground_window)
+    ground_pending = (
+        (ground_window > 0.0)
+        & aerial_ready
+        & (~possible)
+        & (ground_closest <= config.carry_radius_m + radius)
+        & (ground_height <= pelvis + radius)
+    )
     return ContactGeometry(
+        ground_candidate=ground_candidate,
+        ground_pending=ground_pending,
+        ground_closest_m=jnp.minimum(ground_closest, distance),
+        aerial_candidate=aerial_candidate,
+        aerial_pending=aerial_pending,
+        aerial_closest_m=jnp.minimum(aerial_closest, distance),
         possible=possible,
         requested_intent=intent,
         mechanism=mechanism,
@@ -493,34 +629,23 @@ def _limit_generated_state(
     candidate: jax.Array,
     generated_limit: jax.Array,
 ) -> jax.Array:
-    incoming_size = jnp.sqrt(jnp.sum(incoming * incoming) + _SAFE_NORM_EPS)
-    candidate_size = jnp.sqrt(jnp.sum(candidate * candidate) + _SAFE_NORM_EPS)
+    incoming_size = jnp.sqrt(vec.sum_squares(incoming) + _SAFE_NORM_EPS)
+    candidate_size = jnp.sqrt(vec.sum_squares(candidate) + _SAFE_NORM_EPS)
     limit = jnp.maximum(incoming_size, generated_limit)
     return candidate * jnp.minimum(1.0, limit / (candidate_size + _DIV_EPS))
 
 
-def apply_foot_actuation(
+def foot_strike_aim(
     ball,
     players,
     action: PhysicsAction,
-    actor: jax.Array,
+    safe_actor: jax.Array,
     *,
     ball_geometry: BallGeometry = _DEFAULT_BALL_GEOMETRY,
     config: ContactPhysics = _DEFAULT_CONTACT_PHYSICS,
-) -> FootActuation:
-    """이미 선택·검증된 actor의 PASS/SHOOT foot impulse를 적용한다."""
+):
+    """Compute the actor's requested power, horizontal direction, launch angle and 3-D strike direction."""
 
-    player_count = players.position.shape[0]
-    actor = jnp.asarray(actor, dtype=jnp.int32)
-    actor_valid = (actor >= 0) & (actor < player_count)
-    safe_actor = jnp.clip(actor, 0, player_count - 1)
-    intent = action.requested_intent[safe_actor]
-    applied = (
-        actor_valid
-        & ball.live
-        & players.active[safe_actor]
-        & ((intent == INTENT_PASS) | (intent == INTENT_SHOOT))
-    )
     power = action.force_power[safe_actor]
     raw_direction = action.force_direction[safe_actor]
     direction = jnp.where(
@@ -528,7 +653,7 @@ def apply_foot_actuation(
         raw_direction,
         players.body_forward[safe_actor],
     )
-    direction_norm = jnp.sqrt(jnp.sum(direction * direction) + _SAFE_NORM_EPS)
+    direction_norm = jnp.sqrt(vec.sum_squares(direction) + _SAFE_NORM_EPS)
     direction = direction / direction_norm
     height_fraction = jnp.clip(
         (ball.position[2] - ball_geometry.radius_m)
@@ -552,15 +677,75 @@ def apply_foot_actuation(
         ),
         dtype=ball.velocity.dtype,
     )
+    return power, direction, launch, impulse_direction
+
+
+def apply_foot_actuation(
+    ball,
+    players,
+    action: PhysicsAction,
+    actor: jax.Array,
+    *,
+    ball_geometry: BallGeometry = _DEFAULT_BALL_GEOMETRY,
+    config: ContactPhysics = _DEFAULT_CONTACT_PHYSICS,
+    ball_mass_kg: float = _DEFAULT_BALL_MASS_KG,
+    struck_velocity: jax.Array | None = None,
+) -> FootActuation:
+    """Apply the PASS/SHOOT foot strike of an already selected and validated actor.
+
+    The foot hits the ball with the collision law of ``impact.strike``. Kicking a stationary
+    ball at power 1 gives exactly ``kick_speed_max_mps``; an incoming ball adds speed by
+    restitution. The resulting speed is capped at the larger of the observed maximum-kick
+    envelope (``kick_speed_max_mps``) and the incoming speed. A given ``struck_velocity``
+    is taken as the strike result already computed from the same inputs and is not
+    recomputed (shared with the contact response).
+    """
+
+    player_count = players.position.shape[0]
+    actor = jnp.asarray(actor, dtype=jnp.int32)
+    actor_valid = (actor >= 0) & (actor < player_count)
+    safe_actor = jnp.clip(actor, 0, player_count - 1)
+    intent = action.requested_intent[safe_actor]
+    applied = (
+        actor_valid
+        & ball.live
+        & players.active[safe_actor]
+        & ((intent == INTENT_PASS) | (intent == INTENT_SHOOT))
+    )
+    power, direction, launch, impulse_direction = foot_strike_aim(
+        ball, players, action, safe_actor, ball_geometry=ball_geometry, config=config
+    )
     release_speed = power * config.kick_speed_max_mps
+    transfer, mass_ratio, swing_max = segment_coefficients(
+        config.impact,
+        SEGMENT_FOOT,
+        ball_mass_kg,
+        foot_speed_max_mps=config.kick_speed_max_mps,
+    )
+    player_velocity = jnp.asarray(
+        (players.velocity[safe_actor, 0], players.velocity[safe_actor, 1], 0.0),
+        dtype=ball.velocity.dtype,
+    )
+    if struck_velocity is None:
+        struck = strike(
+            ball.velocity,
+            player_velocity,
+            impulse_direction,
+            power,
+            transfer=transfer,
+            mass_ratio=mass_ratio,
+            segment_speed_max=swing_max,
+            friction_coefficient=config.impact.friction_coefficient,
+        ).astype(ball.velocity.dtype)
+    else:
+        struck = jnp.asarray(struck_velocity, dtype=ball.velocity.dtype)
     velocity = _limit_generated_state(
         ball.velocity,
-        ball.velocity + release_speed * impulse_direction,
+        struck,
         jnp.asarray(config.kick_speed_max_mps, dtype=ball.velocity.dtype),
     )
 
-    # "The effect of surface geometry on soccer ball trajectories" (Barber &
-    # Carré, 2010, doi:10.1007/s12283-010-0048-x)의 launch spin 범위를 따른다.
+    # Launch spin range follows Barber & Carré 2010 (doi:10.1007/s12283-010-0048-x).
     spin_limit = config.spin_max_radps * power
     lateral_axis = jnp.asarray(
         (-direction[1], direction[0], 0.0), dtype=ball.spin.dtype
@@ -591,7 +776,7 @@ def apply_foot_actuation(
 
 
 def empty_contact_result() -> ContactResult:
-    """명시적인 int32·bool dtype의 contact 없음 값을 만든다."""
+    """Build the no-contact value with explicit int32 and bool dtypes."""
 
     return ContactResult(
         actor=jnp.int32(NO_PLAYER),
@@ -645,8 +830,10 @@ __all__ = [
     "PhysicsAction",
     "apply_foot_actuation",
     "decode_physics_action",
+    "foot_strike_aim",
     "empty_contact_result",
     "evaluate_contact_geometry",
+    "goalkeeper_hand_reach",
     "fresh_trap_control_grace",
     "verified_controlled_carrier",
 ]

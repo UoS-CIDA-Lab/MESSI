@@ -1,7 +1,8 @@
-"""정책의 직선 저고도 패스를 위한 slip-to-roll 도달시간 근사.
+"""Slip-to-roll arrival-time approximation for the policy's straight low passes.
 
-환경 solver를 대체하지 않는다. 횡방향 slip, curl과 공중 bounce는 caller가 적용 범위를
-제한해야 한다. Receiver별 [N,K] 감속 profile과 query [N,Q]만 보관한다.
+It does not replace the environment solver. The caller must restrict its use to cases
+without lateral slip, curl or airborne bounces. Only a per-receiver [N,K] deceleration
+profile and [N,Q] queries are kept.
 """
 
 import math
@@ -59,12 +60,12 @@ def _rolling_query(distance, speed, physics, integration_dt_s):
     original_distance = distance
     maximum_a = max(physics.rolling_deceleration_knots_mps2)
     margin = 2*speed*integration_dt_s + .5*maximum_a*integration_dt_s**2
-    # 같은 거리 여유를 ETA에도 적용한다. 정지점 gate만 보수적으로 바꾸고
-    # 남은 도달시간은 낙관적인 continuous 값으로 두지 않는다.
+    # Apply the same distance margin to the ETA too, so that not only the stopping
+    # gate is conservative but the arrival time is not left at the optimistic continuous value.
     distance = distance + margin[:, None]
-    # Knot별 loop와 index carry 대신 한 번 비교해 query 축에서 count한다. XLA는
-    # 이 bounded [N,Q,K] 비교를 fused reduce로 처리해 production lane workload에서
-    # 임시 메모리 증가 없이 warm latency를 낮춘다.
+    # One comparison counted over the knot axis instead of a per-knot loop with an
+    # index carry: XLA fuses this bounded [N,Q,K] comparison into a single reduce
+    # without extra temporary memory.
     index = jnp.sum(
         distance[:, :, None] > ends[:, None, :], axis=-1, dtype=jnp.int32
     )
@@ -73,8 +74,8 @@ def _rolling_query(distance, speed, physics, integration_dt_s):
         return jnp.take_along_axis(value, index, axis=1)
     top, bottom, m, b, start, elapsed = map(gather, (high, low, slope, intercept, starts, start_times))
     remaining = jnp.maximum(distance-start, 0.)
-    # d(distance)/d(speed) = -speed / deceleration. Newton 단계를 구간 안으로
-    # 제한해 고정 16회 bisection보다 적은 적분 평가로 root를 찾는다.
+    # d(distance)/d(speed) = -speed / deceleration. Newton steps clipped to the bracket
+    # find the root with fewer integral evaluations than a fixed 16-step bisection.
     current = .5*(bottom+top)
     def refine(_, bounds):
         lower, upper, current = bounds
@@ -93,8 +94,8 @@ def _rolling_query(distance, speed, physics, integration_dt_s):
         0, 8, refine, (bottom, top, current)
     )
     duration, _ = _integrals(top, speed_at_distance, m, b)
-    # Continuous 감속과 semi-implicit physics의 정지점 차이를 거리로 제한한다.
-    # 이 여유의 검증 범위는 caller가 사용하는 dt 및 test의 physics 조건에 한정된다.
+    # The distance margin bounds the stopping-point gap between continuous deceleration
+    # and the semi-implicit physics; it holds only for the caller's dt and physics settings.
     reachable = distance <= ends[:, -1, None]
     return jnp.where(original_distance == 0., 0., jnp.where(reachable, elapsed+duration, jnp.inf))
 
@@ -103,17 +104,18 @@ def ground_arrival_times(
     distance, release_speed, surface_velocity, *,
     physics: BallPhysics = BallPhysics(), integration_dt_s: float = .0125,
 ):
-    """거리 [N,Q] m, 속도/표면속도 [N] m/s -> 도달시간 [N,Q] s.
+    """Distance [N,Q] m, speed/surface speed [N] m/s -> arrival time [N,Q] s.
 
-    초기 ray 방향 속도만 사용한다. 표면속도는 spin으로 인한 접지점 속도의 ray 성분이다.
-    정지거리 여유 안쪽의 도달만 반환하며 미도달·비유한 값·역방향 초기속도는 +inf다.
-    거리 0은 유효한 입력에서 0이다. Custom physics의 knot를 그대로 적분하며 이 함수는
-    no-player-contact의 연속 지면 근사이지 arbitrary timebase의 정확 solver가 아니다.
+    Only the initial speed along the ray is used. The surface speed is the ray component of
+    the contact-point velocity caused by spin. Only arrivals inside the stopping-distance
+    margin are returned; unreachable, non-finite or backward initial speeds give +inf.
+    Distance 0 gives 0 for valid input. Custom physics knots are integrated as given; this is
+    a continuous no-player-contact ground approximation, not an exact solver for any timebase.
     """
     if not isinstance(integration_dt_s, numbers.Real) or isinstance(integration_dt_s, bool):
-        raise TypeError('integration_dt_s는 static 실수여야 한다')
+        raise TypeError('integration_dt_s must be a static real number')
     if not math.isfinite(integration_dt_s) or integration_dt_s <= 0.:
-        raise ValueError('integration_dt_s는 유한한 양수여야 한다')
+        raise ValueError('integration_dt_s must be a finite positive number')
     distance, release_speed, surface_velocity = (
         jnp.asarray(value, jnp.float32) for value in (distance, release_speed, surface_velocity)
     )
@@ -141,7 +143,19 @@ def ground_arrival_times(
     at_distance_speed = jnp.sqrt(jnp.maximum(energy, 0.))
     early_time = 2*distance/jnp.maximum(speed[:, None]+at_distance_speed, 1.e-6)
     early_time = jnp.where(energy >= 0., early_time, jnp.inf)
-    rolling_time = _rolling_query(jnp.maximum(distance-slip_distance[:, None], 0.),
-                                  rolling_speed, physics, integration_dt_s)
-    result = jnp.where(distance <= slip_distance[:, None], early_time, slip_time[:, None]+rolling_time)
+    # The integrator slows a skidding ball by at least the turf deceleration
+    # D(v). When D at release already exceeds Coulomb friction, the ball
+    # follows D from release; otherwise it skids at μg and then rolls on D.
+    turf_bound = _interp_knots(
+        speed,
+        jnp.asarray(physics.rolling_speed_knots_mps, jnp.float32),
+        jnp.asarray(physics.rolling_deceleration_knots_mps2, jnp.float32),
+    ) >= slide_a
+    skid_distance = jnp.where(turf_bound, 0., slip_distance)
+    rolling_time = _rolling_query(
+        jnp.maximum(distance-skid_distance[:, None], 0.),
+        jnp.where(turf_bound, speed, rolling_speed), physics, integration_dt_s)
+    result = jnp.where(
+        turf_bound[:, None], rolling_time,
+        jnp.where(distance <= slip_distance[:, None], early_time, slip_time[:, None]+rolling_time))
     return jnp.where(valid, jnp.where(distance == 0., 0., result), jnp.inf)

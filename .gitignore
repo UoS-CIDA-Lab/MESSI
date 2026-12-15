@@ -11,6 +11,9 @@ dist/
 .uv-cache/
 AGENTS.md
 /tests/
+/experiments/
 .messi_*_tmp*
 output/
 artifacts/
+
+/messi/policies/legacy/

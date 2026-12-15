@@ -1,4 +1,4 @@
-"""이미 확정된 contest foul을 Law 12 restart로 변환한다."""
+"""Convert an already confirmed contest foul into a Law 12 restart."""
 
 from __future__ import annotations
 
@@ -17,13 +17,13 @@ from messi.core.constants import (
     TEAM_0,
     TEAM_1,
 )
-from messi.core.contact import OUTCOME_FOUL
+from messi.core.contact import OUTCOME_FOUL, empty_contact_result
 from messi.core.numeric import require_float32_representable
 
 
 @dataclass(frozen=True, slots=True)
 class FoulLaw:
-    """Direct-free-kick foul의 penalty-area 및 penalty-mark 치수."""
+    """Penalty-area and penalty-mark dimensions for direct-free-kick fouls."""
 
     penalty_area_length_m: float = 16.5
     penalty_area_half_width_m: float = 20.16
@@ -37,14 +37,14 @@ class FoulLaw:
         ):
             value = require_float32_representable(name, getattr(self, name))
             if not lower <= value <= upper:
-                raise ValueError(f"{name}은 [{lower}, {upper}] 범위여야 한다")
+                raise ValueError(f"{name} must be in [{lower}, {upper}]")
 
 
 DEFAULT_FOUL_LAW = FoulLaw()
 
 
 class FoulEvent(NamedTuple):
-    """보고서와 replay 검증에 필요한 compact foul 사실."""
+    """Compact foul facts needed for reports and replay validation."""
 
     occurred: jax.Array
     offender: jax.Array
@@ -88,7 +88,7 @@ def resolve_contest_foul(
     ball_radius_m: float = 0.11,
     law: FoulLaw = DEFAULT_FOUL_LAW,
 ) -> FoulResolution:
-    """확정된 direct-contact foul을 free-kick 또는 penalty로 원자적으로 적용한다."""
+    """Atomically apply a confirmed direct-contact foul as a free kick or penalty."""
 
     player_count = state.players.position.shape[0]
     offender = jnp.asarray(contest.foul_actor, dtype=jnp.int32)
@@ -145,8 +145,8 @@ def resolve_contest_foul(
         dtype=position.dtype,
     )
     restart_spot = jnp.where(penalty, penalty_spot, clipped_spot)
-    # Contest victim은 이미 active carrier로 검증됐다. 피해자를 taker로 유지하면
-    # 별도 player-axis argmin 없이 causal identity도 보존된다.
+    # The contest victim is already validated as the active carrier. Keeping the victim as taker
+    # preserves causal identity without a separate player-axis argmin.
     taker = victim
     coherent = occurred & state.players.active[safe_victim]
     candidate = state._replace(
@@ -161,6 +161,10 @@ def resolve_contest_foul(
             player=jnp.int32(NO_PLAYER),
             previous_team=state.possession.team,
             control_ticks=jnp.int32(0),
+            pressure_owner=jnp.int32(NO_PLAYER),
+            pressure_actor=jnp.int32(NO_PLAYER),
+            pressure_seconds=jnp.float32(0.0),
+            last_contact=empty_contact_result(),
         ),
         restart=state.restart._replace(
             kind=restart_kind,

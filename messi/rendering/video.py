@@ -1,4 +1,4 @@
-"""FootballWorld presentation contract를 따르는 host-side MP4 renderer."""
+"""Host-side MP4 renderer for recorded matches."""
 
 from __future__ import annotations
 
@@ -87,7 +87,7 @@ def _render_segment(job):
 
 
 def _trajectory_history(values, start: int, stop: int, current) -> np.ndarray:
-    """현재 위치로 끝나는 짧은 host trajectory 구간을 만든다."""
+    """Build a short host trajectory segment ending at the current position."""
 
     history = np.asarray(values[start : stop + 1]).copy()
     if history.shape[0]:
@@ -96,7 +96,7 @@ def _trajectory_history(values, start: int, stop: int, current) -> np.ndarray:
 
 
 def _build_video_analysis(match_report, host, team, *, source_start_frame: int):
-    """기존 report와 전달 trajectory에서 영상 하단 요약을 축약한다."""
+    """Condense the bottom-of-video summary from the existing report and the passed trajectory."""
 
     dt = float(match_report.control_dt_s)
     credits = {
@@ -270,7 +270,7 @@ def _build_live_metric_history(
     dt: float,
     position: np.ndarray,
 ) -> list[dict[str, object]]:
-    """30초 prefix별 선수 이동·소유·스태미나 요약을 만든다."""
+    """Build per-30-second-prefix summaries of player movement, possession and stamina."""
 
     position = np.asarray(position, dtype=np.float64)
     active = np.asarray(host.states.players.active, dtype=bool)
@@ -432,25 +432,25 @@ def _build_live_metric_history(
 def _validated_render_frame_rates(
     fps: object, control_fps: object
 ) -> tuple[int, float]:
-    """Output FPS가 trajectory control frame 시각을 정확히 보존하는지 검증한다."""
+    """Check that the output FPS exactly preserves the trajectory control frame times."""
 
     if isinstance(fps, bool) or not isinstance(fps, int) or fps <= 0:
-        raise ValueError("fps는 양의 정수여야 한다")
+        raise ValueError("fps must be a positive integer")
     try:
         trajectory_fps = float(control_fps)
     except (TypeError, ValueError, OverflowError) as error:
-        raise ValueError("control_fps는 finite positive여야 한다") from error
+        raise ValueError("control_fps must be finite and positive") from error
     if (
         isinstance(control_fps, bool)
         or not math.isfinite(trajectory_fps)
         or trajectory_fps <= 0.0
     ):
-        raise ValueError("control_fps는 finite positive여야 한다")
+        raise ValueError("control_fps must be finite and positive")
     if fps < trajectory_fps and not math.isclose(
         float(fps), trajectory_fps, rel_tol=1.0e-9, abs_tol=0.0
     ):
         raise ValueError(
-            "fps는 trajectory control_fps 이상이어야 한다: "
+            "fps must be at least the trajectory control_fps: "
             f"fps={fps}, control_fps={trajectory_fps:g}"
         )
     ratio = float(fps) / trajectory_fps
@@ -459,33 +459,33 @@ def _validated_render_frame_rates(
         ratio, float(nearest_multiple), rel_tol=1.0e-9, abs_tol=1.0e-9
     ):
         raise ValueError(
-            "fps는 trajectory control_fps의 양의 정수배여야 한다: "
+            "fps must be a positive integer multiple of the trajectory control_fps: "
             f"fps={fps}, control_fps={trajectory_fps:g}, ratio={ratio:g}"
         )
     return fps, trajectory_fps
 
 
 def _resolve_ffmpeg_executable() -> str:
-    """설치된 imageio-ffmpeg가 선택한 encoder executable을 반환한다."""
+    """Return the encoder executable chosen by the installed imageio-ffmpeg."""
 
     try:
         import imageio_ffmpeg
     except ModuleNotFoundError as error:
         raise RuntimeError(
-            "MP4 rendering에는 imageio-ffmpeg dependency가 필요하다"
+            "MP4 rendering requires the imageio-ffmpeg dependency"
         ) from error
     try:
         return str(imageio_ffmpeg.get_ffmpeg_exe())
     except RuntimeError as error:
-        raise RuntimeError("FFmpeg MP4 encoder를 찾을 수 없다") from error
+        raise RuntimeError("cannot find the FFmpeg MP4 encoder") from error
 
 
 def _goal_frame_mask(evaluation, frame_count: int) -> np.ndarray:
-    """Post-transition state와 exact receipt에서 goal source frame을 찾는다."""
+    """Find goal source frames from the post-transition state and exact receipts."""
 
     scores = np.asarray(evaluation.states.score)
     if scores.shape != (frame_count, 2):
-        raise ValueError("rendering score trajectory shape은 (frame, 2)여야 한다")
+        raise ValueError("rendering score trajectory shape must be (frame, 2)")
     goals = np.zeros(frame_count, dtype=bool)
     if frame_count > 1:
         goals[1:] = np.any(scores[1:] > scores[:-1], axis=-1)
@@ -498,12 +498,12 @@ def _goal_frame_mask(evaluation, frame_count: int) -> np.ndarray:
         return goals
     if occurred is None or kind is None:
         raise ValueError(
-            "rendering boundary receipt에는 occurred와 kind가 모두 필요하다"
+            "rendering boundary receipt needs both occurred and kind"
         )
     occurred = np.asarray(occurred, dtype=bool)
     kind = np.asarray(kind, dtype=np.int32)
     if occurred.shape != (frame_count,) or kind.shape != (frame_count,):
-        raise ValueError("rendering boundary receipt의 time축은 state와 같아야 한다")
+        raise ValueError("rendering boundary receipt time axis must match the state")
     return goals | (occurred & (kind == BALL_EVENT_GOAL))
 
 
@@ -515,11 +515,11 @@ def _copy_render_fields_to_host(
     include_analysis=False,
     analysis_sample_frames=300,
 ):
-    """MP4에 필요한 trajectory leaf만 host로 옮긴다.
+    """Move only the trajectory leaves the MP4 needs to the host.
 
-    Event Capture receipt 전체와 physics ``State`` 전체를 ``device_get``하면 긴 경기의
-    rendering에서 불필요한 host transfer와 peak memory가 커진다. Goal overlay에 필요한
-    boundary scalar가 있으면 그 둘만 보존한다.
+    ``device_get`` of the whole Event Capture receipt and the whole physics ``State`` would inflate
+    host transfer and peak memory when rendering a long match. When the boundary scalars needed for
+    the goal overlay are present, only those two are kept.
     """
 
     states = evaluation.states
@@ -539,11 +539,11 @@ def _copy_render_fields_to_host(
         getattr(states, "possession", None), "player", None
     )
     if include_analysis and possession_player is None:
-        raise ValueError("MATCH MOMENTUM 분석에는 possession.player trajectory가 필요하다")
+        raise ValueError("MATCH MOMENTUM analysis requires a possession.player trajectory")
     stamina_long = getattr(states.players, "stamina_long", None)
     stamina_short = getattr(states.players, "stamina_short", None)
     if include_analysis and (stamina_long is None or stamina_short is None):
-        raise ValueError("FINAL STAMINA 분석에는 long·short stamina trajectory가 필요하다")
+        raise ValueError("FINAL STAMINA analysis requires long and short stamina trajectories")
     payload = (
         states.control_tick[source_slice],
         first_half_wall_end_tick,
@@ -557,6 +557,8 @@ def _copy_render_fields_to_host(
         roster.team_id,
         roster.is_goalkeeper,
         roster.player_id,
+        None if stamina_long is None else stamina_long[source_slice],
+        None if stamina_short is None else stamina_short[source_slice],
     )
     if include_analysis:
         source_start = 0 if source_slice.start is None else int(source_slice.start)
@@ -604,15 +606,17 @@ def _copy_render_fields_to_host(
         team,
         goalkeeper,
         player_id,
-    ) = copied[:12]
-    host_possession_player = copied[12] if include_analysis else None
-    final_stamina_long = copied[13] if include_analysis else None
-    final_stamina_short = copied[14] if include_analysis else None
-    final_active = copied[15] if include_analysis else None
-    sample_global_frames = copied[16] if include_analysis else None
-    stamina_long_samples = copied[17] if include_analysis else None
-    stamina_short_samples = copied[18] if include_analysis else None
-    restart_layout = copied[19] if include_analysis else None
+        frame_stamina_long,
+        frame_stamina_short,
+    ) = copied[:14]
+    host_possession_player = copied[14] if include_analysis else None
+    final_stamina_long = copied[15] if include_analysis else None
+    final_stamina_short = copied[16] if include_analysis else None
+    final_active = copied[17] if include_analysis else None
+    sample_global_frames = copied[18] if include_analysis else None
+    stamina_long_samples = copied[19] if include_analysis else None
+    stamina_short_samples = copied[20] if include_analysis else None
+    restart_layout = copied[21] if include_analysis else None
     host_boundary = (
         None
         if boundary_occurred is None and boundary_kind is None
@@ -626,6 +630,8 @@ def _copy_render_fields_to_host(
             players=SimpleNamespace(
                 position=player_position,
                 active=player_active,
+                stamina_long=frame_stamina_long,
+                stamina_short=frame_stamina_short,
                 final_stamina_long=final_stamina_long,
                 final_stamina_short=final_stamina_short,
                 final_active=final_active,
@@ -663,16 +669,16 @@ def _validate_render_shapes(
     *,
     validate_values=True,
 ) -> int:
-    """Encoder process를 열기 전에 dense rendering 축 contract를 검증한다."""
+    """Validate the dense rendering axis contract before opening the encoder process."""
 
     ticks = host.states.control_tick
     if ticks.ndim != 1 or ticks.shape[0] <= 0:
-        raise ValueError("rendering control_tick은 비어 있지 않은 (frame,)이어야 한다")
+        raise ValueError("rendering control_tick must be a non-empty (frame,)")
     frame_count = int(ticks.shape[0])
     position = host.states.players.position
     if position.ndim != 3 or position.shape[0] != frame_count or position.shape[2] != 2:
         raise ValueError(
-            "rendering player position shape은 (frame, player, 2)여야 한다"
+            "rendering player position shape must be (frame, player, 2)"
         )
     player_count = int(position.shape[1])
     expected_shapes = (
@@ -703,7 +709,7 @@ def _validate_render_shapes(
     )
     for name, actual, expected in expected_shapes:
         if actual != expected:
-            raise ValueError(f"rendering {name} shape은 {expected}여야 한다: {actual}")
+            raise ValueError(f"rendering {name} shape must be {expected}: {actual}")
     boundary = getattr(getattr(host, "receipts", None), "boundary", None)
     if boundary is not None:
         occurred, kind = (
@@ -712,16 +718,16 @@ def _validate_render_shapes(
         )
         if (occurred is None) != (kind is None):
             raise ValueError(
-                "rendering boundary receipt에는 occurred와 kind가 모두 필요하다"
+                "rendering boundary receipt needs both occurred and kind"
             )
         if occurred is not None and (
             np.shape(occurred) != (frame_count,) or np.shape(kind) != (frame_count,)
         ):
             raise ValueError(
-                "rendering boundary receipt의 time축은 state와 같아야 한다"
+                "rendering boundary receipt time axis must match the state"
             )
     if validate_values and np.any((team < 0) | (team > 1)):
-        raise ValueError("rendering roster team_id는 0 또는 1이어야 한다")
+        raise ValueError("rendering roster team_id must be 0 or 1")
     return frame_count
 
 
@@ -749,7 +755,7 @@ def _render_parallel(
     mode="analysis",
     output_start: int = 0,
 ) -> Path:
-    """구간을 나눠 동시에 encode한 뒤 ffmpeg concat으로 이어 붙인다."""
+    """Encode segments concurrently, then join them with ffmpeg concat."""
 
     probability_history = ()
     if analysis is not None and analysis.get("win_probability_rate_model") is not None:
@@ -840,7 +846,7 @@ def _render_parallel(
                     "ffmpeg": ffmpeg,
                 }
             )
-        # Package import 없이 standalone backend를 실행해 JAX 초기화를 피한다.
+        # Run the standalone backend without the package import to avoid JAX initialization.
         children = []
         paths = []
         environment = os.environ.copy()
@@ -889,7 +895,7 @@ def _render_parallel(
                 paths.append(job["path"])
             for child in children:
                 if child.wait() != 0:
-                    raise RuntimeError("MP4 구간 renderer 실행에 실패했다")
+                    raise RuntimeError("MP4 segment renderer failed")
         except BaseException:
             for child in children:
                 with suppress(BaseException):
@@ -939,7 +945,7 @@ def _render_parallel(
             or staging.stat().st_size == 0
         ):
             raise RuntimeError(
-                "FFmpeg segment concat에 실패했다: "
+                "FFmpeg segment concat failed: "
                 f"{completed.stderr.decode('utf-8', 'replace')[:200]}"
             )
         staging.replace(destination)
@@ -965,44 +971,44 @@ def render_match_video(
     team_names: tuple[str, str] | None = None,
     mode: str = "analysis",
 ) -> Path:
-    """Recording trajectory를 perspective H.264 MP4로 encode한다.
+    """Encode a recording trajectory as a perspective H.264 MP4.
 
-    Frame 생성은 output index의 함수이므로 ``workers``를 1보다 크게 주면 구간을
-    나눠 별도 process에서 동시에 encode하고 ffmpeg concat으로 이어 붙인다.
-    ``workers``는 상한이며 짧은 구간은 초기화 비용을 줄이기 위해 단일 process를 쓴다.
-    Worker는 NumPy·Agg 전용 script를 실행하므로 caller의 main을 다시 import하지 않는다.
+    Frame generation is a function of the output index, so ``workers`` greater than 1 splits the
+    output into segments encoded concurrently in separate processes and joined with ffmpeg concat.
+    ``workers`` is an upper bound; short ranges use a single process to save start-up cost.
+    Workers run a NumPy/Agg-only script, so the caller's main is not re-imported.
 
-    ``[start_frame, stop_frame)``은 원본 control frame index 구간이다.
-    생략하면 전체 trajectory를 출력하며 원본 시계와 overlay를 보존한다.
-    ``team_names``를 전달하면 HOME/AWAY 기본 표기를 실제 팀명으로 바꾼다.
-    ``mode``는 ``"analysis"``(기본) 또는 ``"rollout"``이며, rollout은 분석 패널을
-    숨기고 경기장·미니맵·intent 표현을 화면 전체에 배치한다. rollout에서는
-    ``match_report``를 전달할 수 없다.
+    ``[start_frame, stop_frame)`` is a range of original control frame indices.
+    When omitted the whole trajectory is rendered, keeping the original clock and overlays.
+    ``team_names`` replaces the default HOME/AWAY labels with actual team names.
+    ``mode`` is ``"analysis"`` (default) or ``"rollout"``; rollout hides the analysis panels and
+    lays out the pitch, minimap and intent display over the whole frame. ``match_report`` cannot
+    be passed in rollout mode.
     """
 
     fps, control_fps = _validated_render_frame_rates(fps, control_fps)
     if not isinstance(mode, str) or mode not in ("analysis", "rollout"):
-        raise ValueError("mode는 'analysis' 또는 'rollout'이어야 한다")
+        raise ValueError("mode must be 'analysis' or 'rollout'")
     if mode == "rollout" and match_report is not None:
-        raise ValueError("rollout mode에서는 match_report를 전달할 수 없다")
+        raise ValueError("match_report cannot be passed in rollout mode")
     if match_report is not None:
         try:
             report_control_dt = float(match_report.control_dt_s)
         except (AttributeError, TypeError, ValueError, OverflowError) as error:
-            raise ValueError("match_report에 유효한 control_dt_s가 없다") from error
+            raise ValueError("match_report has no valid control_dt_s") from error
         if not np.isclose(report_control_dt, 1.0 / control_fps, rtol=1.0e-9, atol=0.0):
-            raise ValueError("match_report의 control_dt_s가 control_fps와 다르다")
+            raise ValueError("match_report control_dt_s differs from control_fps")
     if not math.isfinite(float(halftime_seconds)) or halftime_seconds <= 0.0:
-        raise ValueError("halftime_seconds는 finite positive여야 한다")
+        raise ValueError("halftime_seconds must be finite and positive")
     if isinstance(workers, bool) or not isinstance(workers, int) or workers <= 0:
-        raise ValueError("workers는 양의 정수여야 한다")
+        raise ValueError("workers must be a positive integer")
     style = RenderStyle() if style is None else style
     if type(style) is not RenderStyle:
-        raise TypeError("style은 RenderStyle이어야 한다")
+        raise TypeError("style must be a RenderStyle")
     if type(contact_physics) is not ContactPhysics:
-        raise TypeError("contact_physics는 ContactPhysics여야 한다")
+        raise TypeError("contact_physics must be a ContactPhysics")
     if type(ball_geometry) is not BallGeometry:
-        raise TypeError("ball_geometry는 BallGeometry여야 한다")
+        raise TypeError("ball_geometry must be a BallGeometry")
     if team_names is None:
         display_team_names = ("HOME", "AWAY")
     elif (
@@ -1013,7 +1019,7 @@ def render_match_video(
             for name in team_names
         )
     ):
-        raise ValueError("team_names는 비어 있지 않은 팀명 2개여야 한다 (각 12자 이하)")
+        raise ValueError("team_names must be two non-empty team names (12 characters or fewer each)")
     else:
         display_team_names = tuple(name.strip() for name in team_names)
     field_half_extent = _validated_field_half_extent(field_half_extent)
@@ -1028,14 +1034,14 @@ def render_match_video(
         if not (name == "stop_frame" and value is None) and (
             isinstance(value, bool) or not isinstance(value, int)
         ):
-            raise ValueError(f"{name}은 정수여야 한다")
+            raise ValueError(f"{name} must be an integer")
     stop_frame = frame_count if stop_frame is None else stop_frame
     if not 0 <= start_frame < stop_frame <= frame_count:
-        raise ValueError("구간은 0 <= start_frame < stop_frame <= frame 수여야 한다")
+        raise ValueError("range must satisfy 0 <= start_frame < stop_frame <= frame count")
     destination = Path(path)
     if destination.suffix.lower() != ".mp4":
-        raise ValueError("render_match_video output은 .mp4여야 한다")
-    # GOAL hold 직전 score와 마지막 subframe의 lookahead만 함께 회수한다.
+        raise ValueError("render_match_video output must be .mp4")
+    # Fetch only the score just before the GOAL hold and the lookahead of the last subframe.
     source_start = max(
         0, start_frame - math.ceil(style.goal_hold_seconds * control_fps) - 1
     )
@@ -1114,7 +1120,7 @@ def render_match_video(
             process = _start_ffmpeg(ffmpeg_executable, staging, fps=fps, style=style)
             stream = process.stdin
             if stream is None:
-                raise RuntimeError("FFmpeg MP4 encoder의 input pipe가 없다")
+                raise RuntimeError("FFmpeg MP4 encoder has no input pipe")
             goal_visible = _goal_visible_mask(
                 goal_frames,
                 output_count,
@@ -1173,24 +1179,32 @@ def render_match_video(
                     ball_trail=_trajectory_history(
                         host.states.ball.position, ball_trail_start, source_index, ball_position
                     ),
+                    stamina_long=(
+                        None if host.states.players.stamina_long is None
+                        else np.asarray(host.states.players.stamina_long[source_index])
+                    ),
+                    stamina_short=(
+                        None if host.states.players.stamina_short is None
+                        else np.asarray(host.states.players.stamina_short[source_index])
+                    ),
                 )
                 try:
                     stream.write(frame)
                 except OSError as error:
-                    raise RuntimeError("FFmpeg MP4 frame 전달에 실패했다") from error
+                    raise RuntimeError("failed to pass the frame to FFmpeg MP4") from error
             try:
                 stream.close()
             except OSError as error:
                 raise RuntimeError(
-                    "FFmpeg MP4 frame stream을 종료하지 못했다"
+                    "failed to close the FFmpeg MP4 frame stream"
                 ) from error
             return_code = process.wait()
             if return_code != 0:
                 raise RuntimeError(
-                    f"FFmpeg MP4 encoding에 실패했다 (exit code {return_code})"
+                    f"FFmpeg MP4 encoding failed (exit code {return_code})"
                 )
             if not staging.is_file() or staging.stat().st_size <= 0:
-                raise RuntimeError("FFmpeg MP4 encoder가 유효한 output을 만들지 않았다")
+                raise RuntimeError("FFmpeg MP4 encoder did not produce a valid output")
             renderer.close()
             renderer = None
             staging.replace(destination)

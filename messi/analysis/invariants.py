@@ -1,4 +1,4 @@
-"""긴 경기 chunk를 device graph 밖에서 점검하는 invariant 집계기."""
+"""Invariant aggregator that checks long match chunks outside the device graph."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from messi.core.contact import MECHANISM_GOALKEEPER_HAND, OUTCOME_CATCH
 
 @dataclass(frozen=True, slots=True)
 class MatchInvariantReport:
-    """경기 전체에서 발견한 상태 이상과 최장 정체 구간."""
+    """State anomalies found over the whole match and the longest stall spans."""
 
     nonfinite_frames: int
     first_nonfinite_frame: int
@@ -28,7 +28,7 @@ class MatchInvariantReport:
 
 
 class MatchInvariantAuditor:
-    """연속 host chunk 사이의 streak를 보존하는 O(1) 집계기."""
+    """O(1) aggregator that preserves streaks across consecutive host chunks."""
 
     def __init__(self, roster) -> None:
         team, is_goalkeeper = jax.device_get(
@@ -47,7 +47,7 @@ class MatchInvariantAuditor:
         self._longest_hold = 0
 
     def update_roster(self, roster) -> None:
-        """Management 경계 뒤의 authoritative goalkeeper metadata를 갱신한다."""
+        """Update the authoritative goalkeeper metadata after a management boundary."""
 
         team, is_goalkeeper = jax.device_get(
             (roster.team_id, roster.is_goalkeeper)
@@ -55,9 +55,9 @@ class MatchInvariantAuditor:
         team = np.asarray(team, dtype=np.int32)
         is_goalkeeper = np.asarray(is_goalkeeper, dtype=bool)
         if team.shape != self._team.shape or is_goalkeeper.shape != self._team.shape:
-            raise ValueError("roster player축은 invariant audit 중 바뀔 수 없다")
+            raise ValueError("roster player axis cannot change during an invariant audit")
         if not np.array_equal(team, self._team):
-            raise ValueError("roster team_id는 invariant audit 중 바뀔 수 없다")
+            raise ValueError("roster team_id cannot change during an invariant audit")
         self._is_goalkeeper = is_goalkeeper.copy()
 
     @staticmethod
@@ -68,18 +68,23 @@ class MatchInvariantAuditor:
         return current, longest
 
     def add(self, states) -> None:
-        # Public auditor에 device trajectory가 직접 들어와도 leaf별 implicit
-        # synchronization을 만들지 않는다. Recording accumulator에서 이미 host인
-        # PyTree가 들어오면 이 호출은 구조만 보존하는 no-op이다.
+        # Even when a device trajectory is passed to the public auditor, avoid an implicit
+        # per-leaf synchronization. When the recording accumulator passes a PyTree already on
+        # the host, this call is a no-op that only preserves the structure.
         states = jax.device_get(states)
         leaves = [np.asarray(value) for value in jax.tree.leaves(states)]
         if not leaves:
             return
         count = int(leaves[0].shape[0])
-        nonfinite = np.zeros(count, dtype=bool)
-        for value in leaves:
-            if np.issubdtype(value.dtype, np.inexact):
-                nonfinite |= ~np.isfinite(value).reshape(count, -1).all(axis=1)
+        if hasattr(states, "nonfinite_frames"):
+            nonfinite = np.asarray(states.nonfinite_frames, dtype=bool)
+            if nonfinite.shape != (count,):
+                raise ValueError("nonfinite_frames must match the frame axis")
+        else:
+            nonfinite = np.zeros(count, dtype=bool)
+            for value in leaves:
+                if np.issubdtype(value.dtype, np.inexact):
+                    nonfinite |= ~np.isfinite(value).reshape(count, -1).all(axis=1)
         indices = np.flatnonzero(nonfinite)
         if indices.size and self._first_nonfinite < 0:
             self._first_nonfinite = self._frames + int(indices[0])

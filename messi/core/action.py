@@ -1,4 +1,4 @@
-"""한 control frame에 사용하는 고정 shape 5-intent player action."""
+"""Fixed-shape five-intent player action used for one control frame."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ ACTION_SCHEMA = f"messi.intent-action/{ACTION_SCHEMA_VERSION}"
 def _canonicalize_intent(
     intent: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """submitted, effective, invalid intent를 int32 narrowing 전에 분리한다."""
+    """Split submitted, effective and invalid intents before int32 narrowing."""
 
     int32_limits = np.iinfo(np.int32)
     if isinstance(intent, (jax.Array, jax.core.Tracer)):
@@ -61,7 +61,7 @@ def _canonicalize_intent(
         if jnp.issubdtype(source.dtype, jnp.bool_) or not jnp.issubdtype(
             source.dtype, jnp.integer
         ):
-            raise TypeError("intent는 bool이 아닌 integer dtype이어야 한다")
+            raise TypeError("intent must have a non-bool integer dtype")
         source_limits = np.iinfo(np.dtype(source.dtype))
         if (
             source_limits.min >= int32_limits.min
@@ -85,14 +85,14 @@ def _canonicalize_intent(
         try:
             source = np.asarray(intent)
         except (TypeError, ValueError) as exc:
-            raise TypeError("intent는 integer array여야 한다") from exc
+            raise TypeError("intent must be an integer array") from exc
         if source.dtype == np.dtype(object):
             flat_values = tuple(source.flat)
             if any(
                 isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral)
                 for value in flat_values
             ):
-                raise TypeError("intent는 bool이 아닌 integer dtype이어야 한다")
+                raise TypeError("intent must have a non-bool integer dtype")
             submitted_host = np.asarray(
                 [
                     int(value)
@@ -106,7 +106,7 @@ def _canonicalize_intent(
             if np.issubdtype(source.dtype, np.bool_) or not np.issubdtype(
                 source.dtype, np.integer
             ):
-                raise TypeError("intent는 bool이 아닌 integer dtype이어야 한다")
+                raise TypeError("intent must have a non-bool integer dtype")
             representable = source <= int32_limits.max
             if np.issubdtype(source.dtype, np.signedinteger):
                 representable &= source >= int32_limits.min
@@ -129,7 +129,7 @@ def _canonicalize_intent(
 
 
 class ActionIntent(IntEnum):
-    """정책이 선택할 수 있는 전체 categorical intent."""
+    """All categorical intents a policy can choose."""
 
     MOVE = INTENT_MOVE
     CONTROL = INTENT_CONTROL
@@ -139,7 +139,7 @@ class ActionIntent(IntEnum):
 
 
 class DecodedIntentAction(NamedTuple):
-    """5개 intent와 물리 단위로 decode된 continuous control."""
+    """The five intents and continuous controls decoded into physical units."""
 
     intent: jax.Array
     contact: jax.Array
@@ -150,11 +150,11 @@ class DecodedIntentAction(NamedTuple):
 
 
 class IntentAction(NamedTuple):
-    """5-way intent와 일곱 개의 정규화된 continuous control.
+    """Five-way intent and seven normalized continuous controls.
 
-    `SHOOT`는 득점 시도와 defensive clearance를 모두 포함한다. 두 행동의 물리적
-    차이는 방향, power, launch, spin과 경기 맥락에서 결정하며 별도 `CLEAR`
-    category는 제공하지 않는다.
+    `SHOOT` covers both scoring attempts and defensive clearances. The physical difference
+    between them comes from direction, power, launch, spin and match context; there is no
+    separate `CLEAR` category.
     """
 
     intent: jax.Array
@@ -169,18 +169,18 @@ class IntentAction(NamedTuple):
         intent: jax.Array,
         continuous: jax.Array,
     ) -> IntentAction:
-        """categorical intent와 trailing 7-vector를 검증하고 정규화한다."""
+        """Validate and normalize the categorical intent and the trailing 7-vector."""
 
         continuous = jnp.asarray(continuous, dtype=jnp.float32)
         if continuous.shape[-1:] != (ACTION_CONTINUOUS_DIM,):
             raise ValueError(
-                "continuous의 마지막 dimension은 "
-                f"{ACTION_CONTINUOUS_DIM}이어야 한다: {continuous.shape}"
+                "continuous last dimension must be "
+                f"{ACTION_CONTINUOUS_DIM}: {continuous.shape}"
             )
         _, effective_intent, _ = _canonicalize_intent(intent)
         if effective_intent.shape != continuous.shape[:-1]:
             raise ValueError(
-                "intent shape는 continuous prefix와 같아야 한다: "
+                "intent shape must equal the continuous prefix: "
                 f"{effective_intent.shape} != {continuous.shape[:-1]}"
             )
         controls = jnp.clip(
@@ -209,7 +209,7 @@ class IntentAction(NamedTuple):
         )
 
     def as_continuous_array(self) -> jax.Array:
-        """categorical intent를 제외한 일곱 continuous control을 반환한다."""
+        """Return the seven continuous controls without the categorical intent."""
 
         return jnp.concatenate(
             (
@@ -222,7 +222,7 @@ class IntentAction(NamedTuple):
         ).astype(jnp.float32)
 
     def decode(self) -> DecodedIntentAction:
-        """임의 생성된 NamedTuple 입력까지 sanitize한 뒤 물리 control로 decode한다."""
+        """Sanitize (including arbitrarily built NamedTuple input), then decode into physical controls."""
 
         sanitized = self.from_array(self.intent, self.as_continuous_array())
         return DecodedIntentAction(
@@ -236,14 +236,14 @@ class IntentAction(NamedTuple):
 
     @classmethod
     def neutral(cls, player_count: int) -> IntentAction:
-        """지정한 선수 수에 맞는 MOVE intent와 0 control을 반환한다."""
+        """Return MOVE intents with zero controls for the given player count."""
 
         if (
             not isinstance(player_count, Integral)
             or isinstance(player_count, bool)
             or player_count < 0
         ):
-            raise ValueError("player_count는 음이 아닌 정수여야 한다")
+            raise ValueError("player_count must be a non-negative integer")
         count = int(player_count)
         return cls.from_array(
             jnp.full(count, INTENT_MOVE, dtype=jnp.int32),
@@ -252,11 +252,11 @@ class IntentAction(NamedTuple):
 
     @classmethod
     def move_only(cls, move: jax.Array) -> IntentAction:
-        """입력 movement만 보존한 MOVE action을 반환한다."""
+        """Return a MOVE action that keeps only the given movement."""
 
         move = jnp.asarray(move, dtype=jnp.float32)
         if move.shape[-1:] != (2,):
-            raise ValueError(f"move의 마지막 dimension은 2여야 한다: {move.shape}")
+            raise ValueError(f"move last dimension must be 2: {move.shape}")
         prefix = move.shape[:-1]
         continuous = jnp.zeros((*prefix, ACTION_CONTINUOUS_DIM), dtype=jnp.float32)
         continuous = continuous.at[..., ACTION_MOVE].set(move)
@@ -267,7 +267,7 @@ class IntentAction(NamedTuple):
 
 
 def neutral_action(player_count: int) -> IntentAction:
-    """표준 neutral player action을 반환한다."""
+    """Return the standard neutral player action."""
 
     return IntentAction.neutral(player_count)
 

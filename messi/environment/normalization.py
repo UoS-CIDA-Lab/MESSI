@@ -1,4 +1,4 @@
-"""SI `SharedScene`과 model 입력 사이의 고정·가역 normalization."""
+"""Fixed, invertible normalization between the SI `SharedScene` and model input."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ _DEFAULT_CONTACT_PHYSICS = ContactPhysics()
 @jax.tree_util.register_static
 @dataclass(frozen=True, slots=True)
 class ObservationNormalization:
-    """runtime sample이 아니라 immutable environment 상한에서 만든 scale."""
+    """Scales built from immutable environment limits, not runtime samples."""
 
     position_x_m: float
     position_y_m: float
@@ -52,6 +52,7 @@ class ObservationNormalization:
     ball_height_m: float
     ball_vertical_speed_mps: float
     possession_tick_scale: int
+    pressure_seconds_scale: float
 
     def __post_init__(self) -> None:
         for name in (
@@ -76,25 +77,26 @@ class ObservationNormalization:
             "endurance_factor_scale",
             "ball_height_m",
             "ball_vertical_speed_mps",
+            "pressure_seconds_scale",
         ):
             value = require_float32_representable(name, getattr(self, name))
             if value <= 0.0:
-                raise ValueError(f"{name}은 양수여야 한다")
+                raise ValueError(f"{name} must be positive")
             represented = np.float32(value)
             if represented < np.finfo(np.float32).tiny:
                 raise ValueError(
-                    f"{name}은 float32 최소 positive normal 이상이어야 한다"
+                    f"{name} must be at least the smallest positive float32 normal"
                 )
             with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
                 reciprocal = np.reciprocal(represented)
             if not np.isfinite(reciprocal):
-                raise ValueError(f"{name}의 float32 reciprocal은 유한해야 한다")
+                raise ValueError(f"{name} must have a finite float32 reciprocal")
         try:
             control_tick_scale = require_bounded_integer(
                 "control_tick_scale", self.control_tick_scale, minimum=1
             )
         except TypeError as error:
-            raise ValueError("control_tick_scale은 양의 정수여야 한다") from error
+            raise ValueError("control_tick_scale must be a positive integer") from error
         object.__setattr__(
             self,
             "control_tick_scale",
@@ -105,12 +107,12 @@ class ObservationNormalization:
                 "possession_tick_scale", self.possession_tick_scale, minimum=1
             )
         except TypeError as error:
-            raise ValueError("possession_tick_scale은 양의 정수여야 한다") from error
+            raise ValueError("possession_tick_scale must be a positive integer") from error
         object.__setattr__(self, "possession_tick_scale", possession_tick_scale)
 
 
 class NormalizedSharedScene(NamedTuple):
-    """SharedScene의 구조와 discrete dtype을 보존한 model view."""
+    """Model view of SharedScene that keeps its structure and discrete dtypes."""
 
     valid: jax.Array
     team_id: jax.Array
@@ -131,7 +133,11 @@ class NormalizedSharedScene(NamedTuple):
     ball_live: jax.Array
     stamina_long: jax.Array
     stamina_short: jax.Array
+    stamina_short_fast: jax.Array
+    stamina_short_slow: jax.Array
+    speed_limit_fraction: jax.Array
     possessor: jax.Array
+    controlling: jax.Array
     restart_taker: jax.Array
     score_for: jax.Array
     score_against: jax.Array
@@ -141,7 +147,7 @@ class NormalizedSharedScene(NamedTuple):
 
 
 class NormalizedPolicyObservation(NamedTuple):
-    """PolicyObservation의 구조와 discrete dtype을 보존한 model view."""
+    """Model view of PolicyObservation that keeps its structure and discrete dtypes."""
 
     scene: NormalizedSharedScene
     player_id: jax.Array
@@ -155,9 +161,14 @@ class NormalizedPolicyObservation(NamedTuple):
     formation_anchor: jax.Array
     formation_id: jax.Array
     prospective_offside: jax.Array
+    offside_flagged: jax.Array
+    offside_direct_exempt_team: jax.Array
+    gk_backpass_team: jax.Array
+    yellow_cards: jax.Array
     goalkeeper_claim_available: jax.Array
     goalkeeper_holding: jax.Array
     restart_retouch_blocked: jax.Array
+    incoming_opponent_corner: jax.Array
     restart_kind: jax.Array
     restart_indirect: jax.Array
     ball_height: jax.Array
@@ -166,16 +177,19 @@ class NormalizedPolicyObservation(NamedTuple):
     possession_previous_team: jax.Array
     possession_control_ticks: jax.Array
     possession_episode_ticks: jax.Array
+    pressure_owner: jax.Array
+    pressure_actor: jax.Array
+    pressure_seconds: jax.Array
     last_contact_actor: jax.Array
     last_contact_intent: jax.Array
     last_contact_kick_applied: jax.Array
 
 
-OBSERVATION_LAYOUT_SCHEMA = "messi.normalized-shared-scene/3"
-# Scene 밖의 leaf(능력치·역할·restart 맥락·last contact)까지 포함한 layout이다.
-# Scene만 지문에 넣으면 그 leaf의 순서·dtype이 바뀌어도 checkpoint가 조용히 통과한다.
-POLICY_OBSERVATION_LAYOUT_SCHEMA = "messi.policy-observation-layout/1"
-OBSERVATION_NORMALIZATION_SCHEMA = "messi.observation-normalization/1"
+OBSERVATION_LAYOUT_SCHEMA = "messi.normalized-shared-scene/4"
+# Layout that includes the leaves outside the scene (abilities, roles, restart context, last contact).
+# Fingerprinting only the scene would let a checkpoint pass silently when those leaves change order or dtype.
+POLICY_OBSERVATION_LAYOUT_SCHEMA = "messi.policy-observation-layout/5"
+OBSERVATION_NORMALIZATION_SCHEMA = "messi.observation-normalization/2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,21 +227,22 @@ def make_observation_normalization(
     ball_height_m: float = 5.0,
     ball_vertical_speed_mps: float = 20.0,
     possession_tick_scale: int = 6_000,
+    pressure_seconds_scale: float = 2.0,
     roster: RosterSampling = _DEFAULT_ROSTER_SAMPLING,
     contact: ContactPhysics = _DEFAULT_CONTACT_PHYSICS,
 ) -> ObservationNormalization:
-    """환경 정의에서 한 번만 deterministic normalization scale을 만든다."""
+    """Build the deterministic normalization scales once from the environment definition."""
 
     half_x, half_y = require_float32_field_half_extent(field_half_extent)
     radius = require_float32_representable("ball_radius_m", ball_radius_m)
     if half_x <= 0.0 or half_y <= 0.0 or radius <= 0.0:
-        raise ValueError("field extent와 ball radius는 양수여야 한다")
+        raise ValueError("field extent and ball radius must be positive")
     try:
         maximum_control_ticks = require_bounded_integer(
             "maximum_control_ticks", maximum_control_ticks, minimum=1
         )
     except TypeError as error:
-        raise ValueError("maximum_control_ticks는 양의 정수여야 한다") from error
+        raise ValueError("maximum_control_ticks must be a positive integer") from error
     player_speed = roster.max_max_speed_mps
     ball_speed = contact.kick_speed_max_mps
     relative_x = 2.0 * half_x
@@ -258,6 +273,7 @@ def make_observation_normalization(
         ball_height_m=ball_height_m,
         ball_vertical_speed_mps=ball_vertical_speed_mps,
         possession_tick_scale=possession_tick_scale,
+        pressure_seconds_scale=pressure_seconds_scale,
     )
 
 
@@ -267,7 +283,7 @@ DEFAULT_OBSERVATION_NORMALIZATION = make_observation_normalization()
 def observation_normalization_fingerprint(
     context: ObservationNormalization = DEFAULT_OBSERVATION_NORMALIZATION,
 ) -> str:
-    """모든 normalization scale을 포함한 deterministic contract 지문을 만든다."""
+    """Build a deterministic contract fingerprint covering every normalization scale."""
 
     payload = {
         "schema": OBSERVATION_NORMALIZATION_SCHEMA,
@@ -290,7 +306,7 @@ def normalize_observation(
     scene: SharedScene,
     context: ObservationNormalization = DEFAULT_OBSERVATION_NORMALIZATION,
 ) -> NormalizedSharedScene:
-    """clip 없이 continuous SI leaf만 고정 scale로 나눈다."""
+    """Divide only continuous SI leaves by fixed scales, without clipping."""
 
     position_scale = _xy_scale(
         context.position_x_m, context.position_y_m, scene.position_team.dtype
@@ -332,7 +348,11 @@ def normalize_observation(
         ball_live=scene.ball_live,
         stamina_long=scene.stamina_long,
         stamina_short=scene.stamina_short,
+        stamina_short_fast=scene.stamina_short_fast,
+        stamina_short_slow=scene.stamina_short_slow,
+        speed_limit_fraction=scene.speed_limit_fraction,
         possessor=scene.possessor,
+        controlling=scene.controlling,
         restart_taker=scene.restart_taker,
         score_for=scene.score_for.astype(jnp.float32) / context.score_scale,
         score_against=scene.score_against.astype(jnp.float32) / context.score_scale,
@@ -348,7 +368,7 @@ def restore_observation(
     scene: NormalizedSharedScene,
     context: ObservationNormalization = DEFAULT_OBSERVATION_NORMALIZATION,
 ) -> SharedScene:
-    """NormalizedSharedScene이 나타내는 SI 값을 복원한다."""
+    """Recover the SI values represented by a NormalizedSharedScene."""
 
     position_scale = _xy_scale(
         context.position_x_m, context.position_y_m, scene.position_team.dtype
@@ -390,7 +410,11 @@ def restore_observation(
         ball_live=scene.ball_live,
         stamina_long=scene.stamina_long,
         stamina_short=scene.stamina_short,
+        stamina_short_fast=scene.stamina_short_fast,
+        stamina_short_slow=scene.stamina_short_slow,
+        speed_limit_fraction=scene.speed_limit_fraction,
         possessor=scene.possessor,
+        controlling=scene.controlling,
         restart_taker=scene.restart_taker,
         score_for=jnp.rint(scene.score_for * context.score_scale).astype(jnp.int32),
         score_against=jnp.rint(scene.score_against * context.score_scale).astype(
@@ -408,7 +432,7 @@ def normalize_policy_observation(
     observation: PolicyObservation,
     context: ObservationNormalization = DEFAULT_OBSERVATION_NORMALIZATION,
 ) -> NormalizedPolicyObservation:
-    """전체 PolicyObservation의 continuous leaf만 deterministic하게 정규화한다."""
+    """Deterministically normalize only the continuous leaves of a whole PolicyObservation."""
 
     anchor_scale = _xy_scale(
         context.position_x_m,
@@ -430,9 +454,14 @@ def normalize_policy_observation(
         formation_anchor=observation.formation_anchor / anchor_scale,
         formation_id=observation.formation_id,
         prospective_offside=observation.prospective_offside,
+        offside_flagged=observation.offside_flagged,
+        offside_direct_exempt_team=observation.offside_direct_exempt_team,
+        gk_backpass_team=observation.gk_backpass_team,
+        yellow_cards=observation.yellow_cards,
         goalkeeper_claim_available=observation.goalkeeper_claim_available,
         goalkeeper_holding=observation.goalkeeper_holding,
         restart_retouch_blocked=observation.restart_retouch_blocked,
+        incoming_opponent_corner=observation.incoming_opponent_corner,
         restart_kind=observation.restart_kind,
         restart_indirect=observation.restart_indirect,
         ball_height=observation.ball_height / context.ball_height_m,
@@ -449,6 +478,9 @@ def normalize_policy_observation(
             observation.possession_episode_ticks.astype(jnp.float32)
             / context.possession_tick_scale
         ),
+        pressure_owner=observation.pressure_owner,
+        pressure_actor=observation.pressure_actor,
+        pressure_seconds=observation.pressure_seconds / context.pressure_seconds_scale,
         last_contact_actor=observation.last_contact_actor,
         last_contact_intent=observation.last_contact_intent,
         last_contact_kick_applied=observation.last_contact_kick_applied,
@@ -462,11 +494,11 @@ def _leaf_block(dtype) -> str:
         return "integer"
     if jnp.issubdtype(dtype, jnp.bool_):
         return "boolean"
-    raise TypeError(f"지원하지 않는 observation dtype: {dtype}")
+    raise TypeError(f"unsupported observation dtype: {dtype}")
 
 
 def observation_layout(scene: NormalizedSharedScene) -> ObservationLayout:
-    """Named leaf 의미·shape·dtype와 typed-block offset을 고정한다."""
+    """Pin named-leaf meaning, shape, dtype and typed-block offsets."""
 
     return _layout_from_fields(
         tuple(zip(scene._fields, scene, strict=True)), OBSERVATION_LAYOUT_SCHEMA
@@ -474,10 +506,10 @@ def observation_layout(scene: NormalizedSharedScene) -> ObservationLayout:
 
 
 def policy_observation_layout(observation) -> ObservationLayout:
-    """PolicyObservation 전체(scene + 나머지 leaf)의 layout과 지문을 만든다.
+    """Build the layout and fingerprint of a whole PolicyObservation (scene + remaining leaves).
 
-    Scene만 지문에 넣으면 능력치·역할·restart 맥락·last contact leaf의 순서나 dtype이
-    바뀌어도 checkpoint가 조용히 통과한다. Scene leaf는 ``scene.`` prefix로 구분한다.
+    Fingerprinting only the scene would let a checkpoint pass silently when the order or dtype
+    of the ability, role, restart-context or last-contact leaves changes. Scene leaves carry a ``scene.`` prefix.
     """
 
     fields: list[tuple[str, object]] = []
@@ -544,7 +576,7 @@ def _validate_layout(scene: NormalizedSharedScene, layout: ObservationLayout) ->
     actual = observation_layout(scene)
     if actual.schema != layout.schema or actual.fingerprint != layout.fingerprint:
         raise ValueError(
-            "observation layout이 schema/shape/dtype contract와 일치하지 않는다"
+            "observation layout does not match the schema/shape/dtype contract"
         )
 
 
@@ -553,7 +585,7 @@ def flatten_observation(
     *,
     layout: ObservationLayout | None = None,
 ) -> tuple[FlatObservation, ObservationLayout]:
-    """category dtype을 보존하는 float/int/bool block으로 평탄화한다."""
+    """Flatten into float/int/bool blocks that keep category dtypes."""
 
     resolved = observation_layout(scene) if layout is None else layout
     if layout is not None:
@@ -582,10 +614,10 @@ def unflatten_observation(
     flat: FlatObservation,
     layout: ObservationLayout,
 ) -> NormalizedSharedScene:
-    """검증된 typed block을 원래 NormalizedSharedScene으로 복원한다."""
+    """Restore the original NormalizedSharedScene from validated typed blocks."""
 
     if layout.schema != OBSERVATION_LAYOUT_SCHEMA:
-        raise ValueError(f"지원하지 않는 observation schema: {layout.schema}")
+        raise ValueError(f"unsupported observation schema: {layout.schema}")
     expected = {
         "float": layout.float_size,
         "integer": layout.integer_size,
@@ -603,9 +635,9 @@ def unflatten_observation(
     }
     for block, value in blocks.items():
         if value.ndim != 1 or value.shape[0] != expected[block]:
-            raise ValueError(f"{block} block shape가 layout과 일치하지 않는다")
+            raise ValueError(f"{block} block shape does not match the layout")
         if value.dtype != required_dtype[block]:
-            raise TypeError(f"{block} block dtype이 layout contract와 다르다")
+            raise TypeError(f"{block} block dtype differs from the layout contract")
     restored = []
     for leaf in layout.leaves:
         block = blocks[leaf.block]

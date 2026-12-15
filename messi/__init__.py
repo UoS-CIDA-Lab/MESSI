@@ -1,4 +1,4 @@
-"""MESSI 환경과 내장 rule-based policy의 공개 API."""
+"""Public API of the MESSI environment and the built-in (flow) policy."""
 
 from importlib.metadata import PackageNotFoundError as _PackageNotFoundError
 from importlib.metadata import version as _distribution_version

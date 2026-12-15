@@ -1,4 +1,4 @@
-"""action decode 1회와 fixed-length scan으로 구성한 lean control transition."""
+"""Lean control transition built from one action decode and a fixed-length scan."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
+from messi.core import vec
+from messi.core.indexed import add_at, set_at
 from messi.core.action import (
     INTENT_CHALLENGE,
     INTENT_MOVE,
@@ -61,7 +63,11 @@ from messi.core.contact import (
     fresh_trap_control_grace,
     verified_controlled_carrier,
 )
-from messi.core.contact_response import ContactResponsePhysics, resolve_contact_response
+from messi.core.contact_response import (
+    ContactResponsePhysics,
+    possession_loss_recovery_ticks,
+    resolve_contact_response,
+)
 from messi.core.contest import (
     SAMPLE_CONTEST,
     ContestOverride,
@@ -89,6 +95,7 @@ from messi.core.goalkeeper import (
     empty_goalkeeper_holding_event,
     goalkeeper_hand_allowed_mask,
     goalkeeper_hand_restricted_mask,
+    held_ball_mask,
     holding_limit_control_ticks,
     release_held_ball,
     resolve_goalkeeper_holding_expiry,
@@ -109,12 +116,12 @@ from messi.core.passive_contact import (
     PassiveContactEvent,
     PassiveContactPhysics,
     apply_passive_contact_provenance,
-    detect_nutmeg,
     empty_nutmeg_event,
     empty_passive_contact_event,
 )
+from messi.core.pressure import update_sustained_pressure
 from messi.core.player_step import step_players
-from messi.core.randomness import frame_random_key, validate_prng_key
+from messi.core.randomness import RandomEvent, event_random_key, frame_random_key, validate_prng_key
 from messi.core.restart import (
     RestartPhysics,
     RestartPreparation,
@@ -127,6 +134,7 @@ from messi.core.restart import (
     repair_restart_taker,
     restart_active,
     restart_taker_release_pose,
+    stoppage_dead_time_elapsed,
 )
 from messi.core.restart_retouch import (
     RestartRetouchEvent,
@@ -144,7 +152,7 @@ from messi.core.rule_arbitration import (
     select_first_stoppage,
 )
 from messi.core.stamina import LongStamina, ShortStamina
-from messi.core.state import RosterState, State
+from messi.core.state import TOUCH_AGE_CAP, RosterState, State
 from messi.core.timebase import (
     DEFAULT_TIMEBASE,
     MAX_INT32_TICKS,
@@ -154,7 +162,7 @@ from messi.core.timebase import (
 
 
 class AppliedContactEvent(NamedTuple):
-    """Event Capture 전용 첫 realized deliberate contact."""
+    """First realized deliberate contact, for Event Capture only."""
 
     occurred: jax.Array
     actor: jax.Array
@@ -168,8 +176,8 @@ class AppliedContactEvent(NamedTuple):
     direction: jax.Array
     launch: jax.Array
     spin: jax.Array
-    # direction·launch는 정책이 요청한 값이고, release_velocity는 contact response가
-    # 실제로 공에 준 3D 속도다. 탄도 높이 복원은 후자만 써야 한다.
+    # direction and launch are what the policy requested; release_velocity is the 3D velocity
+    # the contact response actually gave the ball. Trajectory-height reconstruction must use the latter.
     release_velocity: jax.Array
     restart_kind: jax.Array
     possession_changed: jax.Array
@@ -179,7 +187,7 @@ class AppliedContactEvent(NamedTuple):
 
 
 class FrameEventChronology(NamedTuple):
-    """동일 control frame의 분석 event가 발생한 physics substep."""
+    """Physics substep at which each analysis event of the same control frame occurred."""
 
     rule_stoppage_substep: jax.Array
     passive_contact_substep: jax.Array
@@ -268,11 +276,14 @@ def _applied_contact_event(
 
 
 class ControlFrameReceipt(NamedTuple):
-    """실제 데이터 replay 검증에 필요한 scalar sidecar."""
+    """Scalar sidecar needed to validate replays of real data."""
 
     override_valid: jax.Array
     contact_occurred: jax.Array
     challenge_attempt_count: jax.Array
+    # substeps of this frame in which an aerial duel decided the ball (contest.aerial_duel)
+    aerial_duel_count: jax.Array
+    ground_duel_count: jax.Array
     parameter_consumed: jax.Array
     applied_contact: AppliedContactEvent
     event_chronology: FrameEventChronology
@@ -292,12 +303,14 @@ class ControlFrameReceipt(NamedTuple):
 def _empty_control_frame_receipt(
     dtype=jnp.float32, player_count: int = 22
 ) -> ControlFrameReceipt:
-    """실행되지 않은 control frame의 canonical event sidecar."""
+    """Canonical event sidecar for a control frame that was not executed."""
 
     return ControlFrameReceipt(
         override_valid=jnp.bool_(True),
         contact_occurred=jnp.bool_(False),
         challenge_attempt_count=jnp.int32(0),
+        aerial_duel_count=jnp.int8(0),
+        ground_duel_count=jnp.int8(0),
         parameter_consumed=jnp.zeros(player_count, dtype=jnp.uint16),
         applied_contact=empty_applied_contact_event(dtype),
         event_chronology=empty_frame_event_chronology(),
@@ -316,7 +329,7 @@ def _empty_control_frame_receipt(
 
 
 def _parameter_bits(condition: jax.Array, bits: int) -> jax.Array:
-    """조건별 fixed-width parameter-consumption bit를 만든다."""
+    """Build fixed-width per-condition parameter-consumption bits."""
 
     return jnp.asarray(condition, dtype=jnp.uint16) * jnp.uint16(bits)
 
@@ -339,6 +352,9 @@ class _ControlCarry(NamedTuple):
     override_valid: jax.Array
     contact_occurred: jax.Array
     challenge_attempt_count: jax.Array
+    # substeps of this frame in which an aerial duel decided the ball (contest.aerial_duel)
+    aerial_duel_count: jax.Array
+    ground_duel_count: jax.Array
     parameter_consumed: jax.Array
     applied_contact: AppliedContactEvent
     event_chronology: FrameEventChronology
@@ -360,20 +376,21 @@ class _ControlCarry(NamedTuple):
 def sample_control_contest_overrides(
     timebase: Timebase = DEFAULT_TIMEBASE,
 ) -> ContestOverride:
-    """한 control frame의 모든 contest를 sampling하는 fixed-shape 입력."""
+    """Fixed-shape input that samples every contest of one control frame."""
 
     shape = (timebase.decimation,)
     return ContestOverride(
         winner=jnp.full(shape, SAMPLE_CONTEST, dtype=jnp.int32),
         outcome=jnp.full(shape, SAMPLE_CONTEST, dtype=jnp.int32),
         discipline=jnp.full(shape, SAMPLE_CONTEST, dtype=jnp.int32),
+        foul_actor=jnp.full(shape, SAMPLE_CONTEST, dtype=jnp.int32),
     )
 
 
 def sample_control_body_foul_overrides(
     timebase: Timebase = DEFAULT_TIMEBASE,
 ) -> BodyFoulOverride:
-    """한 control frame의 body foul을 sampling하는 fixed-shape 입력."""
+    """Fixed-shape input that samples the body fouls of one control frame."""
 
     shape = (timebase.decimation,)
     return BodyFoulOverride(
@@ -390,7 +407,9 @@ def _decrement_recovery(players):
         challenge_recovery_substeps=decrement(players.challenge_recovery_substeps),
         contact_lock_substeps=decrement(players.contact_lock_substeps),
         aerial_recovery_substeps=decrement(players.aerial_recovery_substeps),
+        dive_recovery_substeps=decrement(players.dive_recovery_substeps),
         possession_loss_lock_substeps=decrement(players.possession_loss_lock_substeps),
+        possession_loss_recovery_substeps=decrement(players.possession_loss_recovery_substeps),
     )
 
 
@@ -400,7 +419,7 @@ def _passive_contact_updates_provenance(
     passive_actor: jax.Array,
     release_taker: jax.Array,
 ) -> jax.Array:
-    """Actuation 잔여 overlap을 제외한 실제 passive touch mask를 반환한다."""
+    """Return the real passive-touch mask, excluding residual actuation overlap."""
 
     same_release_taker_overlap = (
         release_occurred
@@ -421,11 +440,11 @@ def _validate_frame_inputs(
 ) -> int:
     validate_prng_key(key, name="key")
     if not isinstance(state, State):
-        raise TypeError("state는 State여야 한다")
+        raise TypeError("state must be a State")
     if not isinstance(roster, RosterState):
-        raise TypeError("roster는 RosterState여야 한다")
+        raise TypeError("roster must be a RosterState")
     if not isinstance(action, IntentAction):
-        raise TypeError("action은 IntentAction이어야 한다")
+        raise TypeError("action must be an IntentAction")
     player_count = state.players.position.shape[0]
     validate_player_capacity(player_count)
     vector_shape = (player_count,)
@@ -468,9 +487,9 @@ def _validate_frame_inputs(
         )
         if invalid:
             details = ", ".join(invalid)
-            raise ValueError(f"{owner} player축 shape는 {expected}여야 한다: {details}")
+            raise ValueError(f"{owner} player-axis shape must be {expected}: {details}")
     if state.offside_flagged.shape != (player_count,):
-        raise ValueError("offside_flagged player축은 state player축과 같아야 한다")
+        raise ValueError("offside_flagged player axis must match the state player axis")
     fixed_shape_groups = (
         (
             "state.ball",
@@ -535,7 +554,7 @@ def _validate_frame_inputs(
         )
         if invalid:
             raise ValueError(
-                f"{owner} field shape는 {expected}여야 한다: {', '.join(invalid)}"
+                f"{owner} field shape must be {expected}: {', '.join(invalid)}"
             )
     if overrides is not None:
         expected = (timebase.decimation,)
@@ -546,7 +565,7 @@ def _validate_frame_inputs(
         )
         if any(shape != expected for shape in shapes):
             raise ValueError(
-                f"contest override leaf shape는 {expected}여야 한다: {shapes}"
+                f"contest override leaf shape must be {expected}: {shapes}"
             )
     if body_foul_overrides is not None:
         expected = (timebase.decimation,)
@@ -556,7 +575,7 @@ def _validate_frame_inputs(
         )
         if any(shape != expected for shape in shapes):
             raise ValueError(
-                f"body foul override leaf shape는 {expected}여야 한다: {shapes}"
+                f"body foul override leaf shape must be {expected}: {shapes}"
             )
     return player_count
 
@@ -568,38 +587,38 @@ def _validate_physics_geometry_compatibility(
     restart: RestartPhysics,
     foul: FoulLaw,
 ) -> None:
-    """한 transition 안에서 중복 표현된 float32 physical geometry를 맞춘다."""
+    """Check that physical geometry duplicated within one transition agrees in float32."""
 
     comparisons = (
         (
-            "ContactPhysics.carry_radius_m과 ContestPhysics.carry_radius_m",
+            "ContactPhysics.carry_radius_m and ContestPhysics.carry_radius_m",
             contact.carry_radius_m,
             contest.carry_radius_m,
         ),
         (
-            "ContactPhysics.challenge_radius_m과 ContestPhysics.challenge_radius_m",
+            "ContactPhysics.challenge_radius_m and ContestPhysics.challenge_radius_m",
             contact.challenge_radius_m,
             contest.challenge_radius_m,
         ),
         (
-            "GoalGeometry.width_m / 2와 RestartPhysics.goal_half_width_m",
+            "GoalGeometry.width_m / 2 and RestartPhysics.goal_half_width_m",
             np.float32(0.5) * np.float32(goal.width_m),
             restart.goal_half_width_m,
         ),
         (
-            "RestartPhysics.penalty_area_length_m과 FoulLaw.penalty_area_length_m",
+            "RestartPhysics.penalty_area_length_m and FoulLaw.penalty_area_length_m",
             restart.penalty_area_length_m,
             foul.penalty_area_length_m,
         ),
         (
-            "RestartPhysics.penalty_area_half_width_m과 FoulLaw.penalty_area_half_width_m",
+            "RestartPhysics.penalty_area_half_width_m and FoulLaw.penalty_area_half_width_m",
             restart.penalty_area_half_width_m,
             foul.penalty_area_half_width_m,
         ),
     )
     for label, left, right in comparisons:
         if np.float32(left) != np.float32(right):
-            raise ValueError(f"{label}은 float32에서 같아야 한다")
+            raise ValueError(f"{label} must be equal in float32")
 
 
 def _validate_static_restart_pitch_compatibility(
@@ -608,10 +627,10 @@ def _validate_static_restart_pitch_compatibility(
     body: BodyCollision,
     foul: FoulLaw,
 ) -> None:
-    """Host-static pitch에 restart 합법 배치가 존재하는지 검증한다.
+    """Check that a host-static pitch admits legal restart layouts.
 
-    Low-level transition은 runtime traced extent도 허용한다. JAX leaf가 하나라도 있으면
-    host 값을 읽지 않고 기존 shape-only contract에 맡긴다.
+    The low-level transition also accepts a traced runtime extent. If any leaf is a JAX
+    array, host values are not read and only the shape contract applies.
     """
 
     leaves = jax.tree.leaves(field_half_extent)
@@ -629,15 +648,15 @@ def _validate_static_restart_pitch_compatibility(
 
     if inset_x < -epsilon or inset_y < -epsilon:
         raise ValueError(
-            "field_half_extent는 BodyCollision player centre inset을 포함해야 한다"
+            "field_half_extent must contain the BodyCollision player-centre inset"
         )
     if half_y + epsilon < np.float32(restart.goal_half_width_m):
         raise ValueError(
-            "field_half_extent[1]는 RestartPhysics.goal_half_width_m 이상이어야 한다"
+            "field_half_extent[1] must be at least RestartPhysics.goal_half_width_m"
         )
     if inset_x + epsilon < radius:
         raise ValueError(
-            "field_half_extent[0]에는 kickoff own-half player centre 구간이 있어야 한다"
+            "field_half_extent[0] must leave room for kickoff own-half player centres"
         )
 
     clearance = (
@@ -650,8 +669,8 @@ def _validate_static_restart_pitch_compatibility(
     )
     if maximum_centre_distance + epsilon < clearance:
         raise ValueError(
-            "field_half_extent 안에서 RestartPhysics."
-            "set_piece_opponent_distance_m clearance를 만들 수 없다"
+            "RestartPhysics.set_piece_opponent_distance_m clearance "
+            "cannot be achieved within field_half_extent"
         )
 
     mark_progress = half_x - np.float32(foul.penalty_mark_distance_m)
@@ -701,8 +720,8 @@ def _validate_static_restart_pitch_compatibility(
     )
     if not (longitudinal or upper_lateral or lower_lateral):
         raise ValueError(
-            "field_half_extent 안에서 penalty_area 밖·mark 뒤·clearance를 "
-            "동시에 만족하는 penalty restart 위치를 만들 수 없다"
+            "no penalty restart position within field_half_extent is outside the "
+            "penalty area, behind the mark and clear of opponents at once"
         )
 
 
@@ -740,7 +759,7 @@ def _step_control_impl(
     goalkeeper_holding_physics: GoalkeeperHoldingPhysics = GoalkeeperHoldingPhysics(),
     prepare_restart_layout: bool = True,
 ) -> ControlFrameResult:
-    """Static mode에 따라 lean training 또는 event/replay frame을 전개한다."""
+    """Unroll a lean training frame or an event/replay frame depending on the static mode."""
 
     player_count = _validate_frame_inputs(
         state,
@@ -768,13 +787,16 @@ def _step_control_impl(
             jnp.asarray(goalkeeper_hand_allowed, dtype=jnp.bool_), (player_count,)
         )
     if field_half_extent.shape != (2,):
-        raise ValueError("field_half_extent shape는 (2,)여야 한다")
+        raise ValueError("field_half_extent shape must be (2,)")
     possession_loss_lock_ticks = duration_to_ticks(
         response_physics.possession_loss_lock_s,
         timebase.dt_phys,
         rounding="nearest",
         minimum=1 if response_physics.possession_loss_lock_s > 0.0 else 0,
         maximum=MAX_INT32_TICKS,
+    )
+    possession_loss_recovery_window_ticks = possession_loss_recovery_ticks(
+        response_physics, timebase.dt_phys
     )
 
     taker_repair = repair_restart_taker(state, roster)
@@ -787,7 +809,7 @@ def _step_control_impl(
         restart_active(entry_restart_kind) & state.restart_layout_ready
     )
     if not isinstance(prepare_restart_layout, bool):
-        raise TypeError("prepare_restart_layout은 bool이어야 한다")
+        raise TypeError("prepare_restart_layout must be a bool")
     if prepare_restart_layout:
         prepared = prepare_restart(
             state,
@@ -824,7 +846,7 @@ def _step_control_impl(
         prepared.state, roster, ball=ball_geometry, body=body_collision
     )
     approach_delta = approach_target - prepared.state.players.position[safe_taker]
-    approach_distance_squared = jnp.sum(approach_delta * approach_delta)
+    approach_distance_squared = vec.sum_squares(approach_delta)
     approach_requested = (
         entry_restart_ready & prepared.state.restart_taker_approach & taker_valid
     )
@@ -914,8 +936,12 @@ def _step_control_impl(
     deadline_within_frame = (
         approach_state.restart.substeps_remaining < timebase.decimation
     )
+    # Release only after the per-restart-type minimum dead time has elapsed since the stoppage.
+    dead_time_elapsed = stoppage_dead_time_elapsed(
+        approach_state, timebase=timebase, config=restart_physics
+    )
     non_takers_positioned = jax.lax.cond(
-        deadline_within_frame & (~approaching),
+        deadline_within_frame & (~approaching) & dead_time_elapsed,
         lambda _: ordinary_restart_non_takers_positioned(
             approach_state,
             roster,
@@ -928,7 +954,12 @@ def _step_control_impl(
         lambda _: jnp.bool_(True),
         operand=None,
     )
-    release_due = deadline_within_frame & (~approaching) & non_takers_positioned
+    release_due = (
+        deadline_within_frame
+        & (~approaching)
+        & non_takers_positioned
+        & dead_time_elapsed
+    )
     release_plan = release_restart(
         approach_state,
         roster,
@@ -949,6 +980,28 @@ def _step_control_impl(
         0,
     ).astype(jnp.uint32)
     frame_key = frame_random_key(key, state.control_tick)
+    if possession_loss_recovery_window_ticks > 0:
+        # Off-balance after a dispossession: once the lock is over, each control frame the
+        # player's contact attempt goes through with a probability rising from the floor to 1
+        # over the recovery window (one draw per player per frame, named event).
+        remaining = prepared.state.players.possession_loss_recovery_substeps
+        recovery_progress = jnp.clip(
+            (
+                jnp.float32(possession_loss_lock_ticks + possession_loss_recovery_window_ticks)
+                - remaining.astype(jnp.float32)
+                - jnp.float32(possession_loss_lock_ticks)
+            )
+            / jnp.float32(possession_loss_recovery_window_ticks),
+            0.0,
+            1.0,
+        )
+        floor = jnp.float32(response_physics.possession_loss_recovery_floor)
+        attempt_probability = floor + (jnp.float32(1.0) - floor) * recovery_progress
+        attempt_draw = jax.random.uniform(
+            event_random_key(frame_key, RandomEvent.POSSESSION_LOSS_RECOVERY), (player_count,)
+        )
+        recovered = (remaining <= 0) | (attempt_draw < attempt_probability)
+        physics_action = physics_action._replace(contact=physics_action.contact & recovered)
     goalkeeper_holding_limit = holding_limit_control_ticks(
         timebase=timebase, config=goalkeeper_holding_physics
     )
@@ -973,7 +1026,7 @@ def _step_control_impl(
     initial_contact_attempted = held_release.released & held_actor
     if collect_events:
         held_velocity = held_release.state.ball.velocity
-        held_horizontal_speed = jnp.linalg.norm(held_velocity[:2])
+        held_horizontal_speed = vec.norm(held_velocity[:2])
         held_direction = held_velocity[:2] / jnp.maximum(
             held_horizontal_speed, jnp.asarray(1.0e-9, held_velocity.dtype)
         )
@@ -996,11 +1049,13 @@ def _step_control_impl(
         initial = _ControlCarry(
             state=holding.state,
             contact_attempted=initial_contact_attempted,
-            # Replay가 body-foul stream을 생략하면 stochastic body foul이 남는다.
-            # 이를 strict replay 성공으로 보고하지 않도록 frame validity를 닫는다.
+            # A replay that omits the body-foul stream leaves body fouls stochastic,
+            # so frame validity is cleared to avoid reporting a strict replay success.
             override_valid=jnp.bool_(body_foul_overrides is not None),
             contact_occurred=jnp.bool_(False),
             challenge_attempt_count=jnp.int32(0),
+            aerial_duel_count=jnp.int8(0),
+            ground_duel_count=jnp.int8(0),
             parameter_consumed=_parameter_bits(
                 held_release.released & held_actor,
                 PARAMETER_FORCE_DIRECTION
@@ -1053,6 +1108,13 @@ def _step_control_impl(
                 body_foul_override,
             ) = inputs
         before = carry.state
+        before = before._replace(
+            possession=before.possession._replace(
+                touch_age_substeps=jnp.minimum(
+                    before.possession.touch_age_substeps + 1, TOUCH_AGE_CAP
+                ).astype(jnp.int32)
+            )
+        )
         same_entry_restart = (
             (before.restart.kind == entry_restart_kind)
             & (before.restart.team == entry_restart_team)
@@ -1103,6 +1165,8 @@ def _step_control_impl(
                 field_half_extent,
                 penalty_area_length_m=restart_physics.penalty_area_length_m,
                 penalty_area_half_width_m=restart_physics.penalty_area_half_width_m,
+                ball_radius_m=ball_geometry.radius_m,
+                goal_width_m=goal_geometry.width_m,
             )
             if derive_goalkeeper_hand_allowed
             else goalkeeper_hand_allowed
@@ -1122,6 +1186,10 @@ def _step_control_impl(
                 goalkeeper_hand_restricted=substep_goalkeeper_hand_restricted,
                 ball_geometry=ball_geometry,
                 config=contact_physics,
+                dt=timebase.dt_phys,
+                aerial_window_s=contest_physics.aerial_duel_window_s,
+                ground_window_s=contest_physics.ground_duel_window_s,
+                gravity_mps2=ball_physics.gravity_mps2,
             )
         hand_offence_occurred = jnp.any(geometry.goalkeeper_hand_restricted_attempt)
         hand_offender = jnp.argmax(
@@ -1153,6 +1221,7 @@ def _step_control_impl(
                 regulation_elapsed_fraction=regulation_elapsed_fraction,
                 field_half_extent=field_half_extent,
                 config=contest_physics,
+                dt=timebase.dt_phys,
             )
         else:
             contest = resolve_contest(
@@ -1164,11 +1233,8 @@ def _step_control_impl(
                 regulation_elapsed_fraction=regulation_elapsed_fraction,
                 field_half_extent=field_half_extent,
                 config=contest_physics,
+                dt=timebase.dt_phys,
             )
-        safe_contest_actor = jnp.clip(contest.actor, 0, player_count - 1)
-        challenge_selected = (
-            contest.selected & geometry.challenge_context[safe_contest_actor]
-        )
         with jax.named_scope("messi/contact_response"):
             resolved = resolve_contact_response(
                 contact_state,
@@ -1184,6 +1250,7 @@ def _step_control_impl(
                 ball_physics=ball_physics,
                 goal_geometry=goal_geometry,
                 goal_frame_physics=goal_frame_physics,
+                player_physics=player_physics,
             )
         resolved = resolved._replace(
             state=update_backpass_latch(
@@ -1253,6 +1320,7 @@ def _step_control_impl(
         pinned = jnp.broadcast_to(dead_restart, (player_count,)) & (
             ~(moving_approach_actor | positioning_other)
         )
+        keeper_holding, keeper_slot = held_ball_mask(rule_state, roster)
         with jax.named_scope("messi/player_step"):
             player_step = step_players(
                 rule_state.players,
@@ -1264,6 +1332,16 @@ def _step_control_impl(
                 dt=timebase.dt_phys,
                 boundary_margin_m=approach_margin,
                 pinned=pinned,
+                requested_intent=physics_action.requested_intent,
+                ball_live=rule_state.ball.live,
+                protected_keeper=jnp.where(keeper_holding, keeper_slot, NO_PLAYER),
+                minimum_closing_speed_mps=body_foul_physics.minimum_closing_speed_mps,
+                carrier=jnp.where(
+                    jnp.bool_(body_foul_physics.carrier_charge_enabled),
+                    rule_state.possession.player,
+                    NO_PLAYER,
+                ),
+                charge=body_foul_physics.carrier_charge,
                 player_physics=player_physics,
                 body=body_collision,
                 collision_physics=collision_physics,
@@ -1277,7 +1355,7 @@ def _step_control_impl(
         approach_before = approach_target - rule_state.players.position[safe_taker]
         approach_after = approach_target - player_step.players.position[safe_taker]
         approach_crossed = approaching & (
-            jnp.dot(approach_before, approach_after) <= jnp.float32(0.0)
+            vec.dot(approach_before, approach_after) <= jnp.float32(0.0)
         )
         clamp_approach_actor = approach_actor & approach_crossed
         player_step = player_step._replace(
@@ -1299,8 +1377,8 @@ def _step_control_impl(
                 ),
             )
         )
-        # 데드볼 동안 행동은 자유롭게 고르되 두 stamina store는 얼린다. 재개 준비의
-        # 걷기가 경기 체력을 깎지 않게 하려는 것이며, 같은 이유로 회복도 멈춘다.
+        # During dead ball, actions are free but both stamina stores are frozen so that
+        # walking into restart positions does not drain match stamina; recovery stops too.
         stamina_frozen = jnp.broadcast_to(
             dead_restart & jnp.bool_(restart_physics.freeze_dead_ball_stamina),
             (player_count,),
@@ -1315,6 +1393,11 @@ def _step_control_impl(
                 stamina_frozen,
                 rule_state.players.stamina_short,
                 player_step.players.stamina_short,
+            ),
+            stamina_short_slow=jnp.where(
+                stamina_frozen,
+                rule_state.players.stamina_short_slow,
+                player_step.players.stamina_short_slow,
             ),
             position=jnp.where(
                 pinned[:, None],
@@ -1403,10 +1486,10 @@ def _step_control_impl(
         )
         body_second_yellow = body_yellow & (players.yellow_cards[body_actor] >= 1)
         disciplined_players = foul.state.players._replace(
-            yellow_cards=foul.state.players.yellow_cards.at[body_actor].add(
+            yellow_cards=add_at(foul.state.players.yellow_cards, body_actor, 
                 body_yellow.astype(jnp.int32)
             ),
-            sent_off=foul.state.players.sent_off.at[body_actor].set(
+            sent_off=set_at(foul.state.players.sent_off, body_actor, 
                 foul.state.players.sent_off[body_actor] | body_red | body_second_yellow
             ),
         )
@@ -1432,19 +1515,13 @@ def _step_control_impl(
                 players.velocity[foul_offender] - players.velocity[foul_victim]
             )
             closing_speed = jnp.maximum(
-                jnp.dot(
-                    relative_velocity,
-                    approach / jnp.maximum(jnp.linalg.norm(approach), 1.0e-9),
-                ),
+                vec.dot(relative_velocity, approach / jnp.maximum(jnp.linalg.norm(approach), 1.0e-9)),
                 0.0,
             )
-            offender_speed = jnp.linalg.norm(players.velocity[foul_offender])
-            victim_speed = jnp.linalg.norm(players.velocity[foul_victim])
+            offender_speed = vec.norm(players.velocity[foul_offender])
+            victim_speed = vec.norm(players.velocity[foul_victim])
             alignment = jnp.clip(
-                jnp.dot(
-                    players.velocity[foul_offender],
-                    players.velocity[foul_victim],
-                )
+                vec.dot(players.velocity[foul_offender], players.velocity[foul_victim])
                 / jnp.maximum(offender_speed * victim_speed, 1.0e-9),
                 0.0,
                 1.0,
@@ -1474,11 +1551,11 @@ def _step_control_impl(
                 severity=classification.severity,
                 tactical_effect=classification.tactical_effect,
             )
-        # Contest foul은 deliberate-contact 시각(0.0)에 이미 확정되므로 ball
-        # timeline보다 앞선다. 위 ``foul`` resolution은 contest가 pending일 때
-        # 동일한 입력·시각의 state를 이미 만들었다. 이를 재사용해 restart solver를
-        # 두 번 실행하지 않는다. Body foul은 locomotion 뒤의 물리 시각을 가지므로
-        # passive rule offence와 boundary를 계산한 뒤 하나만 선택한다.
+        # A contest foul is settled at deliberate-contact time (0.0), before the ball
+        # timeline. The ``foul`` resolution above already built the state for the same
+        # inputs and time when the contest is pending; reuse it instead of running the
+        # restart solver twice. A body foul happens at a physics time after locomotion,
+        # so it is chosen against passive rule offences and boundaries computed first.
         moving_rule_state = rule_state._replace(players=players)
         rule_state = jax.tree.map(
             lambda stopped, moving: jnp.where(contest_foul_pending, stopped, moving),
@@ -1505,9 +1582,9 @@ def _step_control_impl(
         retouch_actor = (
             release.active
             & release.untouched
-            # Release와 같은 control frame의 swept passive overlap은 actuation
-            # 자체의 잔여 geometry다. 정상적인 두 번째 touch 판정은 다음 frame부터
-            # 시작한다. 일반 passive response는 그대로 적용되어 공도 분리된다.
+            # Swept passive overlap in the release's control frame is residual geometry of
+            # the actuation itself. Ordinary second-touch detection starts next frame. The
+            # normal passive response still applies, so the ball separates.
             & (~release_plan.occurred)
             & (player_indices == release.taker)
         )
@@ -1523,10 +1600,10 @@ def _step_control_impl(
                 dt=timebase.dt_phys,
                 field_half_extent=field_half_extent,
                 excluded_actor=passive_excluded_actor,
-                # Held-ball PASS/SHOOT actuation은 goalkeeper 몸 안쪽의 anchor에서
-                # 시작한다. 같은 physics frame의 swept overlap은 두 번째 touch가
-                # 아니라 release 자체의 잔여 geometry이므로 release actor만 passive
-                # timeline에서 제외한다. 다른 선수의 contact는 그대로 유효하다.
+                # Held-ball PASS/SHOOT actuation starts from an anchor inside the goalkeeper's
+                # body. Swept overlap in the same physics frame is residual geometry of the
+                # release, not a second touch, so only the release actor is excluded from the
+                # passive timeline. Other players' contacts remain valid.
                 excluded_actor_mask=held_release.released & held_actor,
                 rule_actor_mask=rule_actor_mask,
                 player_start_position=player_start_position,
@@ -1541,11 +1618,11 @@ def _step_control_impl(
         passive_contact = ball_events.passive
         rule_passive_contact = ball_events.rule_passive
         woodwork = ball_events.woodwork
-        # Release와 같은 control frame에서 taker 몸에 남은 swept overlap은 actuation
-        # 자체의 잔여 geometry다. Physics response와 receipt는 보존하되 이를 별도 player
-        # touch로 provenance에 쓰면 ``untouched``가 즉시 닫혀 다음 frame의 실제 second
-        # kick이 합법화된다. 다른 선수의 same-frame contact는 여전히 release restriction을
-        # 정상적으로 끝낸다.
+        # Swept overlap left on the taker's body in the release's control frame is residual
+        # geometry of the actuation. The physics response and receipt are kept, but recording
+        # it as a separate player touch in provenance would close ``untouched`` at once and
+        # legalize a real second kick next frame. Another player's same-frame contact still
+        # ends the release restriction normally.
         passive_provenance_occurred = _passive_contact_updates_provenance(
             release_plan.occurred,
             ball_events.passive_occurred,
@@ -1557,7 +1634,14 @@ def _step_control_impl(
             roster,
             ball_events.last_passive_actor,
             passive_provenance_occurred,
-            possession_loss_lock_substeps=possession_loss_lock_ticks,
+            # A body hit locks the old owner like a lost duel unless passive_contact_loss_lock is off.
+            possession_loss_lock_substeps=(
+                possession_loss_lock_ticks if response_physics.passive_contact_loss_lock else 0
+            ),
+            possession_loss_recovery_substeps=(
+                possession_loss_recovery_window_ticks
+                if response_physics.passive_contact_loss_lock else 0
+            ),
         )
         advanced = clear_backpass_after_passive_contact(
             advanced,
@@ -1707,48 +1791,8 @@ def _step_control_impl(
         boundary = boundary._replace(state=selected_state)
         boundary_opened = boundary.event.occurred
         if collect_events:
-            nutmeg_contact_actor = resolved.contact.actor
-            nutmeg_contact_actor_valid = (nutmeg_contact_actor >= 0) & (
-                nutmeg_contact_actor < player_count
-            )
-            nutmeg_contact_occurred = nutmeg_contact_actor_valid & (
-                resolved.contact.outcome != OUTCOME_NONE
-            )
-            last_contact = before.possession.last_contact
-            provenance_actor = last_contact.actor
-            provenance_valid = (provenance_actor >= 0) & (
-                provenance_actor < player_count
-            )
-            deliberate_provenance = (
-                provenance_valid
-                & (last_contact.mechanism != MECHANISM_NONE)
-                & (last_contact.mechanism != MECHANISM_PASSIVE_BODY)
-                & (last_contact.intent_source != INTENT_SOURCE_NONE)
-            )
-            ground_rebound = (held_state.ball.velocity[2] < 0.0) & (
-                boundary.state.ball.velocity[2] >= 0.0
-            )
-            uninterrupted = (
-                (~nutmeg_contact_occurred)
-                & (~release_now)
-                & (~passive_contact.occurred)
-                & (~woodwork.occurred)
-                & (~boundary.event.occurred)
-                & (~ball_events.event_budget_exhausted)
-                & (~ground_rebound)
-            )
-            raw_nutmeg = detect_nutmeg(
-                held_state.ball.position,
-                boundary.state.ball.position - held_state.ball.position,
-                held_state.ball.live & boundary.state.ball.live,
-                players,
-                roster,
-                attacker=provenance_actor,
-                deliberate=deliberate_provenance,
-                uninterrupted=uninterrupted,
-                ball_radius_m=ball_geometry.radius_m,
-                physics=passive_contact_physics,
-            )
+            # The body is one closed cylinder with no leg gap: no nutmeg can occur.
+            raw_nutmeg = empty_nutmeg_event(held_state.ball.position.dtype)
         penalty_team = after_penalty_team = boundary.state.penalty_completion_team
         penalty_active = boundary.state.penalty_completion_active
         contact_actor = resolved.contact.actor
@@ -1770,9 +1814,7 @@ def _step_control_impl(
         settling_contact = (
             deliberate_contact & (~defending_goalkeeper_contact)
         ) | passive_other_player
-        stopped = jnp.sum(
-            boundary.state.ball.velocity * boundary.state.ball.velocity
-        ) <= jnp.asarray(1.0e-6, dtype=boundary.state.ball.velocity.dtype)
+        stopped = vec.sum_squares(boundary.state.ball.velocity) <= jnp.asarray(1.0e-6, dtype=boundary.state.ball.velocity.dtype)
         penalty_settled = penalty_active & (
             (~boundary.state.ball.live)
             | restart_active(boundary.state.restart.kind)
@@ -1823,7 +1865,7 @@ def _step_control_impl(
             release_contact = release_plan.state.possession.last_contact
             release_safe_actor = jnp.clip(release_contact.actor, 0, player_count - 1)
             release_velocity = release_plan.state.ball.velocity
-            release_horizontal_speed = jnp.linalg.norm(release_velocity[:2])
+            release_horizontal_speed = vec.norm(release_velocity[:2])
             release_direction = release_velocity[:2] / jnp.maximum(
                 release_horizontal_speed,
                 jnp.asarray(1.0e-9, release_velocity.dtype),
@@ -1992,7 +2034,15 @@ def _step_control_impl(
                 ),
                 challenge_attempt_count=(
                     carry.challenge_attempt_count
-                    + challenge_selected.astype(jnp.int32)
+                    + jnp.sum(contest.challenge_resolved, dtype=jnp.int32)
+                ),
+                aerial_duel_count=(
+                    carry.aerial_duel_count
+                    + jnp.asarray(contest.aerial_duel, dtype=jnp.int8)
+                ),
+                ground_duel_count=(
+                    carry.ground_duel_count
+                    + jnp.asarray(contest.ground_duel, dtype=jnp.int8)
                 ),
                 parameter_consumed=(
                     carry.parameter_consumed | substep_parameters
@@ -2086,8 +2136,19 @@ def _step_control_impl(
         state.possession.control_ticks + jnp.int32(1),
         jnp.where(has_control, possession.control_ticks, jnp.int32(0)),
     )
-    # 소유 에피소드는 frame 경계의 team·player identity가 유지되는 동안 이어진다.
-    # 같은 선수의 반복 control touch는 `control_ticks`만 되돌리고 에피소드는 잇는다.
+    possession = update_sustained_pressure(
+        final.state,
+        roster,
+        possession,
+        verified_carrier,
+        state.possession.player,
+        control_dt=timebase.control_dt,
+        challenge_radius_m=contact_physics.challenge_radius_m,
+        ball_radius_m=ball_geometry.radius_m,
+        maximum_seconds=contest_physics.sustained_pressure_full_effect_s,
+    )
+    # A possession episode continues while the team and player identity persist across frame
+    # boundaries. Repeated control touches by the same player reset only `control_ticks`.
     next_control_tick = state.control_tick + jnp.int32(1)
     had_control = (state.possession.team >= 0) & (state.possession.player >= 0)
     same_identity = (state.possession.team == possession.team) & (
@@ -2117,6 +2178,8 @@ def _step_control_impl(
             override_valid=final.override_valid,
             contact_occurred=final.contact_occurred,
             challenge_attempt_count=final.challenge_attempt_count,
+            aerial_duel_count=final.aerial_duel_count,
+            ground_duel_count=final.ground_duel_count,
             parameter_consumed=final.parameter_consumed,
             applied_contact=final.applied_contact,
             event_chronology=final.event_chronology,
@@ -2136,7 +2199,7 @@ def _step_control_impl(
 
 
 def step_control(state, roster, action: IntentAction, key: jax.Array, **kwargs):
-    """Receipt와 override 입력이 없는 일반 학습용 control step."""
+    """Control step for normal training, without receipts or override inputs."""
 
     return _step_control_impl(
         state,
@@ -2157,7 +2220,7 @@ def step_control_with_events(
     key: jax.Array,
     **kwargs,
 ) -> ControlFrameResult:
-    """Sampling 결과와 compact event receipt를 반환하는 평가용 step."""
+    """Evaluation step that returns sampled results and a compact event receipt."""
 
     return _step_control_impl(
         state,
@@ -2180,10 +2243,10 @@ def step_control_replay(
     body_foul_overrides: BodyFoulOverride | None = None,
     **kwargs,
 ) -> ControlFrameResult:
-    """Substep override를 검증·적용하고 receipt를 반환하는 replay step.
+    """Replay step that validates and applies substep overrides and returns a receipt.
 
-    ``body_foul_overrides=None``인 기존 호출은 실행 호환성을 위해 허용하지만
-    ``receipt.override_valid=False``를 반환하므로 strict replay로 성공할 수 없다.
+    Calls with ``body_foul_overrides=None`` are accepted for compatibility but return
+    ``receipt.override_valid=False``, so they cannot succeed as a strict replay.
     """
 
     return _step_control_impl(

@@ -1,4 +1,4 @@
-"""Evaluation output에서 재현 가능한 JSON·Markdown match report를 생성한다."""
+"""Build reproducible JSON and Markdown match reports from evaluation output."""
 
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -30,7 +30,7 @@ from messi.analysis.spatial import (
     SpatialSummary,
     TeamShapeAccumulator,
 )
-from messi.analysis.timeline import PossessionTimelineAccumulator
+from messi.analysis.timeline import PossessionTimelineAccumulator, live_chain_teams
 from messi.core.action import (
     ACTION_INTENT_COUNT,
     INTENT_CHALLENGE,
@@ -39,7 +39,7 @@ from messi.core.action import (
 )
 from messi.core.timebase import DEFAULT_TIMEBASE, Timebase
 
-MATCH_REPORT_SCHEMA = "messi.match-report/28"
+MATCH_REPORT_SCHEMA = "messi.match-report/29"
 
 _FORMATION_NAMES = ("4-3-3", "4-4-2", "3-5-2", "4-2-3-1", "3-4-3")
 _ROLE_NAMES = (
@@ -141,12 +141,12 @@ _POLICY_DECISION_TELEMETRY_FIELDS = (
 
 
 def _challenge_contact_counts(actions, receipts) -> tuple[int, int]:
-    """실제 challenge contest 시도와 그중 foul을 분리해 센다.
+    """Count actual challenge contest attempts and, separately, the fouls among them.
 
-    Contest foul은 contact response 적용 전에 stoppage가 되어
-    ``applied_contact.occurred``에 남지 않는다. Transition contract상 이 foul은
-    substep 시작(``time_fraction == 0``)에 기록되고, swept body-impact foul은 양의
-    time fraction을 가진다. Offender action까지 CHALLENGE인지 확인해 분류한다.
+    A contest foul becomes a stoppage before the contact response is applied, so it is
+    not left in ``applied_contact.occurred``. By the transition contract this foul is
+    recorded at the substep start (``time_fraction == 0``), while a swept body-impact foul has a
+    positive time fraction. Classification also checks that the offender action is CHALLENGE.
     """
 
     applied = receipts.applied_contact
@@ -166,8 +166,8 @@ def _challenge_contact_counts(actions, receipts) -> tuple[int, int]:
         & valid_offender
         & (intents[frame, safe_offender] == INTENT_CHALLENGE)
     )
-    # 현재 transition에서는 두 mask가 배타적이다. Union으로 세어 future receipt가
-    # foul contact도 applied로 보존하더라도 같은 frame을 중복 집계하지 않는다.
+    # In the current transition the two masks are exclusive. Counting the union avoids double-counting
+    # a frame even if a future receipt also keeps the foul contact as applied.
     if hasattr(receipts, "challenge_attempt_count"):
         attempts = int(
             np.asarray(receipts.challenge_attempt_count, dtype=np.int64).sum()
@@ -212,7 +212,7 @@ def build_tactical_summary(
     causal, *, pass_window_frames: int = 9000, goal_line_x: float = 52.5,
     live_ball_minutes: float | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
-    """Attack-normalized causal row를 team별 전술 count로 축약한다."""
+    """Reduce attack-normalized causal rows to per-team tactical counts."""
 
     match_ticks = causal.pass_source_match_ticks
     use_match_ticks = len(match_ticks) == len(causal.pass_map)
@@ -282,9 +282,9 @@ def build_tactical_summary(
             and float(terminal(row)[0]) >= 36.0
             and abs(float(terminal(row)[1])) <= 20.16
         ]
-        # Shot attempt는 goal 근처 forward release(population)이면서 release 탄도가
-        # goal mouth를 폭과 crossbar 높이 모두에서 통과해야 한다. Population 자체는
-        # 유효 슛 비율의 분모로 따로 보고한다.
+        # A shot attempt is a forward release near goal (the population) whose release trajectory
+        # also passes through the goal mouth within both its width and crossbar height. The population
+        # itself is reported separately as the denominator of the on-target shot ratio.
         releases_near_goal = [
             row for row in shots if is_shot_attempt(row, goal_line_x=goal_line_x)
         ]
@@ -323,7 +323,7 @@ def build_tactical_summary(
             for name in _DIRECTION_FIVE
         }
         def is_on_target(row):
-            """Goal, 또는 상대 goalkeeper가 막은 shot. Attempt는 이미 조준을 통과했다."""
+            """A goal, or a shot stopped by the opposing goalkeeper. The attempt already passed the aiming test."""
 
             return row.get("outcome") in ("goal", "saved")
 
@@ -349,6 +349,7 @@ def build_tactical_summary(
             float(np.hypot(goal_line_x - float(source(row)[0]), float(source(row)[1])))
             for row in release_box_known
         ]
+        # Include restart passes; the final window absorbs added time.
         pass_windows = []
         for window in range(6):
             selected = [
@@ -448,6 +449,8 @@ class MatchReport:
     team_intent_counts: tuple[tuple[int, ...], tuple[int, ...]]
     possession_frames: tuple[int, int]
     possession_share: tuple[float, float]
+    live_chain_possession_frames: tuple[int, int]
+    live_chain_possession_share: tuple[float, float]
     team_distance_m: tuple[float, float]
     player_distance_m: tuple[float, ...]
     ball_distance_m: float
@@ -506,13 +509,13 @@ def build_match_report(
     if valid is not None:
         valid = np.asarray(valid, dtype=bool)
         if valid.ndim != 1:
-            raise ValueError("evaluation.valid는 rank-1 time mask여야 한다")
+            raise ValueError("evaluation.valid must be a rank-1 time mask")
         frame_count = int(np.count_nonzero(valid))
         expected = np.arange(valid.size) < frame_count
         if not np.array_equal(valid, expected):
-            raise ValueError("evaluation.valid는 연속된 prefix mask여야 한다")
+            raise ValueError("evaluation.valid must be a contiguous prefix mask")
         if frame_count == 0:
-            raise ValueError("dense match report에는 유효 frame이 하나 이상 필요하다")
+            raise ValueError("a dense match report needs at least one valid frame")
         host = host._replace(
             states=jax.tree.map(
                 lambda value: np.asarray(value)[:frame_count], host.states
@@ -535,6 +538,7 @@ def build_match_report(
     safe = np.clip(possession, 0, team.size - 1)
     valid = (possession >= 0) & (possession < team.size)
     owner_team = np.where(valid, team[safe], -1)
+    chain_team, _ = live_chain_teams(host.states, team)
     stream = extract_events(host.receipts, team_id=team)
     challenge_contact_attempts, challenge_fouls = _challenge_contact_counts(
         host.actions, host.receipts
@@ -557,11 +561,11 @@ def build_match_report(
     team_shape = TeamShapeAccumulator(team)
     team_shape.add(host.states)
     timeline = PossessionTimelineAccumulator(control_dt=timebase.control_dt)
-    timeline.add(owner_team)
+    timeline.add(owner_team, chain_team)
     identity = PlayerGenerationTracker(host_roster)
     generations = identity.finish(int(intents.shape[0]))
     rows = stream.rows()
-    # EVENT_NAMES를 재선언하면 새 event kind가 count에서 조용히 빠진다.
+    # Redeclaring EVENT_NAMES would silently drop new event kinds from the counts.
     counts = {name: sum(row["kind"] == name for row in rows) for name in EVENT_NAMES}
     foul_mask = stream.kind == 5
     foul_severity_counts = np.bincount(stream.severity[foul_mask], minlength=4)[:4]
@@ -604,12 +608,12 @@ def build_match_report(
         initial_ball_position = np.asarray(initial_ball_position, dtype=np.float64)
         if initial_position.shape != state_position.shape[1:]:
             raise ValueError(
-                "initial_state player position shape가 evaluation과 다르다"
+                "initial_state player position shape differs from evaluation"
             )
         if initial_active.shape != state_active.shape[1:]:
-            raise ValueError("initial_state active shape가 evaluation과 다르다")
+            raise ValueError("initial_state active shape differs from evaluation")
         if initial_ball_position.shape != ball_position.shape[1:]:
-            raise ValueError("initial_state ball position shape가 evaluation과 다르다")
+            raise ValueError("initial_state ball position shape differs from evaluation")
         distance_player_position = np.concatenate(
             (initial_position[None, ...], state_position), axis=0
         )
@@ -674,6 +678,11 @@ def build_match_report(
         int(np.count_nonzero(owner_team == 1)),
     )
     controlled_frames = max(sum(possession_frames), 1)
+    chain_frames = (
+        int(np.count_nonzero(chain_team == 0)),
+        int(np.count_nonzero(chain_team == 1)),
+    )
+    chain_total = max(sum(chain_frames), 1)
     telemetry = host.policy_telemetry
     if _has_policy_decision_telemetry(telemetry):
         carrier = np.asarray(telemetry.carrier, dtype=np.int32)
@@ -774,6 +783,11 @@ def build_match_report(
             possession_frames[0] / controlled_frames,
             possession_frames[1] / controlled_frames,
         ),
+        live_chain_possession_frames=chain_frames,
+        live_chain_possession_share=(
+            chain_frames[0] / chain_total,
+            chain_frames[1] / chain_total,
+        ),
         team_distance_m=team_distance,
         player_distance_m=player_distance,
         ball_distance_m=float(np.sum(ball_step_distance)),
@@ -844,12 +858,22 @@ def write_match_report(
         ),
         f"- Final score: {report.final_score[0]}–{report.final_score[1]}",
         (
-            "- Team possession frame: "
+            "- Directly controlled possession frames: "
             f"{report.possession_frames[0]} / {report.possession_frames[1]}"
         ),
         (
-            "- Team possession share: "
+            "- Directly controlled possession share: "
             f"{report.possession_share[0]:.3f} / {report.possession_share[1]:.3f}"
+        ),
+        (
+            "- Live-chain possession frames (pass flight attributed to the last reliable team): "
+            f"{report.live_chain_possession_frames[0]} / "
+            f"{report.live_chain_possession_frames[1]}"
+        ),
+        (
+            "- Live-chain possession share: "
+            f"{report.live_chain_possession_share[0]:.3f} / "
+            f"{report.live_chain_possession_share[1]:.3f}"
         ),
         (
             "- Intent count (MOVE, CONTROL, PASS, SHOOT, CHALLENGE): "

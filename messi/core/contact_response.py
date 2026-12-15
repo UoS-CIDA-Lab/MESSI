@@ -1,4 +1,4 @@
-"""선택된 contest 결과를 deterministic ball·possession response로 변환한다."""
+"""Turn the selected contest result into a deterministic ball and possession response."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from messi.core import vec
+from messi.core.indexed import add_at, set_at
 from messi.core.action import INTENT_CHALLENGE, INTENT_CONTROL, INTENT_MOVE
 from messi.core.ball import BallPhysics
 from messi.core.boundary import GoalGeometry
@@ -47,26 +49,27 @@ from messi.core.contact import (
     ContactResult,
     PhysicsAction,
     apply_foot_actuation,
+    foot_strike_aim,
 )
 from messi.core.contest import ContestResult
 from messi.core.geometry import BallGeometry
 from messi.core.goal_frame import GoalFramePhysics
 from messi.core.goal_threat import is_goal_threat
+from messi.core.movement import PlayerPhysics
+from messi.core.impact import (
+    SEGMENT_FOOT,
+    SEGMENT_HAND,
+    SEGMENT_HEAD,
+    SEGMENT_TORSO,
+    cushion,
+    segment_coefficients,
+    strike,
+)
 from messi.core.numeric import require_float32_representable
 from messi.core.timebase import MAX_INT32_TICKS, duration_to_ticks
 
 _DIV_EPS = 1.0e-9
-_SQUARED_EPS = 1.0e-12
 _MAX_DYNAMIC_COUNTER_TICKS = MAX_INT32_TICKS - 127
-
-
-class ControlResponse(NamedTuple):
-    velocity: jax.Array
-    impulse: jax.Array
-    required_impulse_speed: jax.Array
-    applied_impulse_speed: jax.Array
-    completion: jax.Array
-    success: jax.Array
 
 
 class ContactResolution(NamedTuple):
@@ -77,28 +80,53 @@ class ContactResolution(NamedTuple):
 
 @dataclass(frozen=True, slots=True)
 class ContactResponsePhysics:
-    """non-foot energy retention과 반복 접촉 lock의 design prior."""
+    """Repeated-contact locks and recovery. Except for getting up after a dive, these are
+    all times during which a player cannot touch the ball again; movement is not blocked.
 
-    header_speed_retention: float = 0.90
-    chest_speed_retention: float = 0.10
-    challenge_speed_retention: float = 1.0
+    See README "Contact recovery":
+    - goalkeeper_dive_recovery_s: time to get up after a full dive (consistent with
+      tracking data and Abe et al. 2022).
+    - aerial_attempt_recovery_s: apex-to-landing time of a jump (Cerrah et al. 2014) plus
+      landing absorption.
+    - challenge_recovery_s + lunge: consistent with the shortest intervals between
+      consecutive ground duels of the same player in tracking data; not a direct
+      measurement.
+    - goalkeeper_dive_ground_s: how long a speed cap remains after a full dive. The cap's
+      shape is set by ``PlayerPhysics.dive_floor_speed_mps`` and ``getup_speed_gain_mps2``.
+      A diving keeper ends on the ground while a jumping catch lands on the feet, so only
+      the horizontal effort is used.
+    - The rest (active_contact_interval_s, deliberate_kick_contact_lock_s,
+      possession_loss_lock_s) prevent the same ball being exchanged repeatedly;
+      possession_loss_lock_s is fitted to real-match evidence (see the comment below).
+
+    The ball velocity response comes from the collision law of ``ContactPhysics.impact``.
+    """
+
     active_contact_interval_s: float = 1.0 / 15.0
     deliberate_kick_contact_lock_s: float = 0.21
-    challenge_recovery_s: float = 0.16
-    max_lunge_extra_recovery_s: float = 0.84
+    challenge_recovery_s: float = 0.08
+    max_lunge_extra_recovery_s: float = 0.42
     aerial_attempt_recovery_s: float = 0.5
-    goalkeeper_dive_recovery_s: float = 1.0
-    possession_loss_lock_s: float = 0.16
+    goalkeeper_dive_recovery_s: float = 1.3
+    goalkeeper_dive_ground_s: float = 3.0
+    # Reaction and balance-recovery time before a player who lost the ball to an opponent's
+    # contact can touch it again. Chosen from staged duel scenes so the early retake rate of
+    # a loser who stays near the ball matches real-match tracking data.
+    possession_loss_lock_s: float = 0.5
+    # After the lock the dispossessed player is still off balance: for this long each control
+    # frame his contact attempt (CONTROL, PASS, SHOOT, CHALLENGE) goes through only with a
+    # probability that rises linearly from possession_loss_recovery_floor to 1. A failed draw
+    # is an attempt that does not happen (no touch, no foul). 0 = off (lock only).
+    # Fitted on staged duel scenes taken from real-match tracking geometries.
+    possession_loss_recovery_s: float = 2.0
+    possession_loss_recovery_floor: float = 0.0
+    # Whether a passive body contact (the ball merely hitting an opponent who did not play it) also gives
+    # the old owner the loss lock and recovery above. It is a deflection, not a lost duel: the carrier
+    # keeps his balance and may contest the loose ball at once. It stays on because the real-match
+    # loser retake curve also counts losses by body deflection.
+    passive_contact_loss_lock: bool = True
 
     def __post_init__(self) -> None:
-        for name in (
-            "header_speed_retention",
-            "chest_speed_retention",
-            "challenge_speed_retention",
-        ):
-            value = require_float32_representable(name, getattr(self, name))
-            if not 0.0 <= value <= 1.0:
-                raise ValueError(f"{name}은 [0, 1] 범위여야 한다")
         for name in (
             "active_contact_interval_s",
             "deliberate_kick_contact_lock_s",
@@ -107,15 +135,28 @@ class ContactResponsePhysics:
             "aerial_attempt_recovery_s",
             "goalkeeper_dive_recovery_s",
             "possession_loss_lock_s",
+            "possession_loss_recovery_s",
         ):
             value = require_float32_representable(name, getattr(self, name))
             if not 0.0 <= value <= 2.0:
-                raise ValueError(f"{name}은 [0, 2] 범위여야 한다")
+                raise ValueError(f"{name} must be in [0, 2]")
+        if not isinstance(self.passive_contact_loss_lock, bool):
+            raise TypeError("passive_contact_loss_lock must be a bool")
+        floor = require_float32_representable(
+            "possession_loss_recovery_floor", self.possession_loss_recovery_floor
+        )
+        if not 0.0 <= floor <= 1.0:
+            raise ValueError("possession_loss_recovery_floor must be in [0, 1]")
+        ground = require_float32_representable(
+            "goalkeeper_dive_ground_s", self.goalkeeper_dive_ground_s
+        )
+        if not 0.0 <= ground <= 10.0:
+            raise ValueError("goalkeeper_dive_ground_s must be in [0, 10]")
         if self.active_contact_interval_s < 0.001:
-            raise ValueError("active_contact_interval_s는 0.001 이상이어야 한다")
+            raise ValueError("active_contact_interval_s must be at least 0.001")
         if self.deliberate_kick_contact_lock_s < self.active_contact_interval_s:
             raise ValueError(
-                "deliberate_kick_contact_lock_s는 active_contact_interval_s 이상이어야 한다"
+                "deliberate_kick_contact_lock_s must be at least active_contact_interval_s"
             )
 
 
@@ -126,7 +167,7 @@ _DEFAULT_RESPONSE_PHYSICS = ContactResponsePhysics()
 def _validate_counter_tick_capacity(
     dt: float, response: ContactResponsePhysics
 ) -> None:
-    """float duration이 dynamic int32 recovery counter에 안전하게 들어가는지 검사한다."""
+    """Check that float durations fit safely into the dynamic int32 recovery counters."""
 
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         durations = (
@@ -148,6 +189,8 @@ def _validate_counter_tick_capacity(
                 ),
             ),
             ("possession_loss_lock_s", np.float32(response.possession_loss_lock_s)),
+            ("possession_loss_recovery_s", np.float32(response.possession_loss_recovery_s)),
+            ("goalkeeper_dive_ground_s", np.float32(response.goalkeeper_dive_ground_s)),
         )
         represented_dt = np.float32(dt)
     for name, seconds in durations:
@@ -160,7 +203,7 @@ def _validate_counter_tick_capacity(
             or represented_ticks > np.float32(_MAX_DYNAMIC_COUNTER_TICKS)
         ):
             raise ValueError(
-                f"{name}의 physics tick 수는 int32 state counter 범위여야 한다"
+                f"{name} physics tick count must fit the int32 state counter range"
             )
         try:
             duration_to_ticks(
@@ -172,42 +215,8 @@ def _validate_counter_tick_capacity(
             )
         except (TypeError, ValueError) as error:
             raise ValueError(
-                f"{name}의 physics tick 수는 int32 state counter 범위여야 한다"
+                f"{name} physics tick count must fit the int32 state counter range"
             ) from error
-
-
-def resolve_control_response(
-    incoming_velocity: jax.Array,
-    player_velocity: jax.Array,
-    requested_relative_velocity: jax.Array,
-    *,
-    impulse_speed_limit_mps: jax.Array,
-) -> ControlResponse:
-    """player-relative exit velocity를 bounded impulse로 최대한 달성한다."""
-
-    incoming_velocity = jnp.asarray(incoming_velocity)
-    dtype = incoming_velocity.dtype
-    player_velocity = jnp.asarray(player_velocity, dtype=dtype)
-    requested_relative_velocity = jnp.asarray(requested_relative_velocity, dtype=dtype)
-    target = player_velocity + requested_relative_velocity
-    required = target - incoming_velocity
-    required_squared = jnp.sum(required * required, axis=-1)
-    required_speed = jnp.sqrt(jnp.maximum(required_squared, 0.0))
-    budget = jnp.maximum(jnp.asarray(impulse_speed_limit_mps, dtype=dtype), 0.0)
-    completion = jnp.where(
-        required_squared > _SQUARED_EPS,
-        jnp.minimum(1.0, budget / (required_speed + _DIV_EPS)),
-        1.0,
-    )
-    impulse = required * completion[..., None]
-    return ControlResponse(
-        velocity=incoming_velocity + impulse,
-        impulse=impulse,
-        required_impulse_speed=required_speed,
-        applied_impulse_speed=required_speed * completion,
-        completion=completion,
-        success=required_speed <= budget,
-    )
 
 
 def resolve_contact_response(
@@ -225,8 +234,9 @@ def resolve_contact_response(
     ball_physics: BallPhysics = BallPhysics(),
     goal_geometry: GoalGeometry = GoalGeometry(),
     goal_frame_physics: GoalFramePhysics = GoalFramePhysics(),
+    player_physics: PlayerPhysics = PlayerPhysics(),
 ) -> ContactResolution:
-    """한 contest의 물리 response와 최소 causal state를 갱신한다."""
+    """Update the physical response and the minimal causal state of one contest."""
 
     _validate_counter_tick_capacity(dt, response)
     player_count = state.players.position.shape[0]
@@ -251,7 +261,7 @@ def resolve_contact_response(
     caught = raw_contact & goalkeeper & (raw_outcome == OUTCOME_CATCH)
     parried = raw_contact & goalkeeper & (raw_outcome == OUTCOME_PARRY)
 
-    foot_actuation = apply_foot_actuation(
+    _, _, _, impulse_direction = foot_strike_aim(
         state.ball,
         state.players,
         action,
@@ -259,16 +269,7 @@ def resolve_contact_response(
         ball_geometry=ball_geometry,
         config=contact,
     )
-    launch = foot_actuation.launch
-    direction = foot_actuation.direction
-    impulse_direction = jnp.asarray(
-        (
-            jnp.cos(launch) * direction[0],
-            jnp.cos(launch) * direction[1],
-            jnp.sin(launch),
-        ),
-        dtype=state.ball.velocity.dtype,
-    )
+    impulse_direction = impulse_direction.astype(state.ball.velocity.dtype)
     player_velocity = jnp.asarray(
         (
             state.players.velocity[safe_actor, 0],
@@ -277,27 +278,45 @@ def resolve_contact_response(
         ),
         dtype=state.ball.velocity.dtype,
     )
-    incoming_speed = jnp.linalg.norm(state.ball.velocity)
-    incoming_relative_speed = jnp.linalg.norm(state.ball.velocity - player_velocity)
+    # Every touch below uses the single collision law of ``impact.py``; only the
+    # segment coefficients differ (foot, torso, head, goalkeeper hand).
+    impact = contact.impact
+    ball_mass_kg = ball_physics.mass_kg
+    segment = jnp.where(
+        goalkeeper,
+        SEGMENT_HAND,
+        jnp.where(head, SEGMENT_HEAD, jnp.where(chest, SEGMENT_TORSO, SEGMENT_FOOT)),
+    )
+    transfer, mass_ratio, segment_speed_max = segment_coefficients(
+        impact,
+        segment,
+        ball_mass_kg,
+        foot_speed_max_mps=contact.kick_speed_max_mps,
+    )
+    cushion_transfer, _, _ = segment_coefficients(
+        impact,
+        segment,
+        ball_mass_kg,
+        foot_speed_max_mps=contact.kick_speed_max_mps,
+        cushion=True,
+    )
+    power = action.force_power[safe_actor]
     control_request = (intent == INTENT_CONTROL) | (intent == INTENT_CHALLENGE)
-    chest_relative = (
-        response.chest_speed_retention * incoming_relative_speed * impulse_direction
+    control_target = (
+        player_velocity
+        + power * contact.control_request_speed_max_mps * impulse_direction
     )
-    requested_relative = jnp.where(
-        chest,
-        chest_relative,
-        action.force_power[safe_actor]
-        * contact.control_request_speed_max_mps
-        * impulse_direction,
-    )
-    controlled = resolve_control_response(
+    cushioned, cushion_feasible = cushion(
         state.ball.velocity,
         player_velocity,
-        requested_relative,
-        impulse_speed_limit_mps=jnp.asarray(
-            contact.kick_speed_max_mps, dtype=state.ball.velocity.dtype
-        ),
+        control_target,
+        transfer=cushion_transfer,
+        segment_speed_max=segment_speed_max,
     )
+    # Deterministic: the touch succeeds when the segment can produce the
+    # requested exit velocity within its speed limit.
+    control_ok = cushion_feasible
+    touched_velocity = cushioned.astype(state.ball.velocity.dtype)
     control_eligible = (
         raw_contact
         & control_request
@@ -309,48 +328,56 @@ def resolve_contact_response(
             | (raw_outcome == OUTCOME_TACKLE_WON)
         )
     )
-    control_success = control_eligible & controlled.success
-    control_failure = control_eligible & (~controlled.success)
+    control_success = control_eligible & control_ok
+    control_failure = control_eligible & (~control_ok)
 
-    power = action.force_power[safe_actor]
-    header_speed = incoming_speed * (
-        1.0 - power * (1.0 - response.header_speed_retention)
-    )
-    header_redirected = jnp.where(
-        power > 0.0,
-        header_speed * impulse_direction,
-        state.ball.velocity,
-    )
-    body_retention = jnp.where(
-        chest,
-        response.chest_speed_retention,
-        response.challenge_speed_retention,
-    )
-    redirect_target = body_retention * incoming_speed * impulse_direction
-    redirected = state.ball.velocity + power * (
-        redirect_target - state.ball.velocity
-    )
-    redirected = jnp.where(head, header_redirected, redirected)
-    gated_parry = action.force_power[safe_actor] > 0.0
-    parry_direction = jnp.where(
-        gated_parry,
-        impulse_direction,
-        jnp.asarray(
-            (
-                state.players.body_forward[safe_actor, 0],
-                state.players.body_forward[safe_actor, 1],
-                0.0,
-            ),
-            dtype=state.ball.velocity.dtype,
+    # Strikes: headers, chest and challenge redirects, goalkeeper parries. A
+    # parry without force power is a passive hand block facing body_forward.
+    gated_parry = power > 0.0
+    body_forward = jnp.asarray(
+        (
+            state.players.body_forward[safe_actor, 0],
+            state.players.body_forward[safe_actor, 1],
+            0.0,
         ),
+        dtype=state.ball.velocity.dtype,
     )
-    parry_target = incoming_speed * parry_direction
-    parry_delta = parry_target - state.ball.velocity
-    parry_fraction = jnp.minimum(
-        jnp.where(gated_parry, action.force_power[safe_actor], 1.0),
-        incoming_speed / (jnp.linalg.norm(parry_delta) + _DIV_EPS),
+    strike_direction = jnp.where(
+        goalkeeper & (~gated_parry), body_forward, impulse_direction
     )
-    parried_velocity = state.ball.velocity + parry_fraction * parry_delta
+    struck = strike(
+        state.ball.velocity,
+        player_velocity,
+        strike_direction,
+        power,
+        transfer=transfer,
+        mass_ratio=mass_ratio,
+        segment_speed_max=segment_speed_max,
+        friction_coefficient=impact.friction_coefficient,
+    ).astype(state.ball.velocity.dtype)
+    incoming_speed = vec.norm(state.ball.velocity)
+    foot_envelope = jnp.maximum(
+        incoming_speed, jnp.asarray(contact.kick_speed_max_mps, struck.dtype)
+    )
+    struck_speed = vec.norm(struck)
+    struck = jnp.where(
+        foot,
+        struck * jnp.minimum(1.0, foot_envelope / (struck_speed + _DIV_EPS)),
+        struck,
+    )
+    redirected = struck
+    parried_velocity = struck
+    # A deliberate kick is a foot strike with the same inputs; reuse it.
+    foot_actuation = apply_foot_actuation(
+        state.ball,
+        state.players,
+        action,
+        safe_actor,
+        ball_geometry=ball_geometry,
+        config=contact,
+        ball_mass_kg=ball_mass_kg,
+        struck_velocity=struck,
+    )
     deliberate_kick = raw_contact & foot & (~challenge) & foot_actuation.applied
     body_redirect = raw_contact & (head | chest) & (~control_eligible)
     challenge_redirect = raw_contact & challenge & (~control_eligible)
@@ -362,7 +389,7 @@ def resolve_contact_response(
             parried_velocity,
             jnp.where(
                 control_eligible,
-                controlled.velocity,
+                touched_velocity,
                 jnp.where(
                     body_redirect | challenge_redirect,
                     redirected,
@@ -450,6 +477,9 @@ def resolve_contact_response(
     )
     gains_control = control_success | caught
     loses_control = raw_contact & (~gains_control)
+    pressure_reset = loses_control | (
+        gains_control & (safe_actor != state.possession.player)
+    )
     winner_team = roster.team_id[safe_actor]
     possession = state.possession._replace(
         team=jnp.where(
@@ -472,7 +502,19 @@ def resolve_contact_response(
             1,
             jnp.where(loses_control, 0, state.possession.control_ticks),
         ).astype(jnp.int32),
+        pressure_owner=jnp.where(
+            pressure_reset, NO_PLAYER, state.possession.pressure_owner
+        ).astype(jnp.int32),
+        pressure_actor=jnp.where(
+            pressure_reset, NO_PLAYER, state.possession.pressure_actor
+        ).astype(jnp.int32),
+        pressure_seconds=jnp.where(
+            pressure_reset, 0.0, state.possession.pressure_seconds
+        ).astype(jnp.float32),
         last_contact=last_contact,
+        touch_age_substeps=jnp.where(
+            raw_contact, 0, state.possession.touch_age_substeps
+        ).astype(jnp.int32),
     )
     contact_ticks = duration_to_ticks(
         response.active_contact_interval_s,
@@ -491,14 +533,18 @@ def resolve_contact_response(
             maximum=MAX_INT32_TICKS,
         ),
     )
-    contact_lock = state.players.contact_lock_substeps.at[safe_actor].set(
+    contact_lock = set_at(state.players.contact_lock_substeps, safe_actor, 
         jnp.where(
             raw_contact,
             jnp.where(deliberate_kick, deliberate_kick_ticks, contact_ticks),
             state.players.contact_lock_substeps[safe_actor],
         )
     )
-    challenge_attempt = geometry.possible & geometry.challenge_context
+    # Only challengers whose draw was resolved pay CHALLENGE recovery. One that
+    # was not reached, because a teammate's challenge settled the ball first,
+    # did not commit to contact.
+    challenge_attempt = contest.challenge_resolved
+    unresolved_challenge = geometry.challenge_context & (~contest.challenge_resolved)
     lunge_fraction = jnp.clip(
         (geometry.horizontal_extension - contact.carry_radius_m)
         / jnp.maximum(
@@ -525,16 +571,57 @@ def resolve_contact_response(
         ),
         state.players.challenge_recovery_substeps,
     )
-    aerial_attempt = geometry.possible & (
+    aerial_attempt = geometry.possible & (~unresolved_challenge) & (
         (geometry.mechanism == MECHANISM_HEAD) | geometry.goalkeeper_hand
     )
     standing_height = roster.height
-    # Goalkeeper의 2 m hand envelope를 standing claim과 full-extension dive로
-    # 구분한다. 공 중심이 아니라 가까운 표면까지의 extension을 사용하며, 낮은
-    # lateral dive도 vertical effort가 0이라는 이유로 recovery를 우회하지 않는다.
+    # Split the goalkeeper's 2 m hand envelope into a standing claim and a full-extension
+    # dive. Extension is measured to the near surface, not the ball centre, and a low
+    # lateral dive does not skip recovery just because its vertical effort is 0.
+    # Hands reach the ball as soon as it enters the envelope (instant reach), so
+    # the distance at contact includes ground the keeper would really cover on
+    # foot. A dive is only the stretch left after that walk:
+    # - a loose ball still coming in: the keeper's distance from its path, less
+    #   the distance the keeper could run from rest before the ball's closest
+    #   approach (the simulator's own acceleration profile, no new constant);
+    # - a stopped ball, or one moving away slower than the keeper can run: no
+    #   dive, the keeper walks to it;
+    # - a ball moving away faster, or a challenge at a carrier's feet: the
+    #   contact distance (the keeper goes to ground even when the ball comes
+    #   straight on).
+    # This matches how the fitted reach is measured: after the keeper moved.
+    to_ball = state.ball.position[None, :2] - state.players.position
+    ball_xy_velocity = state.ball.velocity[:2]
+    ball_speed_squared = vec.sum_squares(ball_xy_velocity)
+    ball_speed = jnp.sqrt(ball_speed_squared)
+    along = -vec.dot(to_ball, ball_xy_velocity[None, :])
+    loose = ~geometry.challenge_context
+    approaching = loose & (ball_speed_squared > jnp.float32(0.25)) & (along > 0.0)
+    keeper_max_speed = jnp.asarray(roster.max_speed, jnp.float32)
+    walkable = loose & (~approaching) & (ball_speed < keeper_max_speed)
+    path_offset = jnp.abs(
+        to_ball[:, 0] * ball_xy_velocity[1] - to_ball[:, 1] * ball_xy_velocity[0]
+    ) / jnp.sqrt(jnp.maximum(ball_speed_squared, jnp.float32(0.25)))
+    time_to_path = jnp.where(
+        approaching, along / jnp.maximum(ball_speed_squared, jnp.float32(0.25)), 0.0
+    )
+    # Distance from rest under a(v) = A0 (1 - v / S0), the locomotion profile.
+    s0 = jnp.maximum(
+        jnp.float32(player_physics.theoretical_top_speed_ratio) * keeper_max_speed,
+        jnp.float32(1.0e-3),
+    )
+    a0 = jnp.float32(player_physics.forward_acceleration_mps2)
+    walk = s0 * (time_to_path - (s0 / a0) * -jnp.expm1(-a0 * time_to_path / s0))
+    stretch = jnp.where(
+        approaching,
+        jnp.maximum(
+            path_offset - jnp.asarray(ball_geometry.radius_m, jnp.float32) - walk, 0.0
+        ),
+        jnp.where(walkable, 0.0, geometry.horizontal_extension),
+    )
     goalkeeper_horizontal_effort = jnp.clip(
         (
-            geometry.horizontal_extension
+            jnp.minimum(stretch, geometry.horizontal_extension)
             - jnp.asarray(contact.goalkeeper_standing_radius_m, jnp.float32)
         )
         / jnp.maximum(
@@ -577,13 +664,26 @@ def resolve_contact_response(
         jnp.maximum(state.players.aerial_recovery_substeps, aerial_ticks),
         state.players.aerial_recovery_substeps,
     )
+    # A lateral dive puts the keeper on the ground; a jump catch lands on the
+    # feet. Only the horizontal effort starts the getting-up speed cap.
+    dive_duration = response.goalkeeper_dive_ground_s * goalkeeper_horizontal_effort
+    dive_ticks = jnp.where(
+        dive_duration > 0.0,
+        jnp.maximum(1, jnp.rint(dive_duration / dt).astype(jnp.int32)),
+        0,
+    )
+    dive_recovery = jnp.where(
+        aerial_attempt & geometry.goalkeeper_hand & (goalkeeper_horizontal_effort > 0.0),
+        jnp.maximum(state.players.dive_recovery_substeps, dive_ticks),
+        state.players.dive_recovery_substeps,
+    )
     old_player = state.possession.player
     old_valid = (old_player >= 0) & (old_player < player_count)
     safe_old = jnp.clip(old_player, 0, player_count - 1)
-    # 상대 contact가 clean control 대신 deflection/miscontrol만 만들어도 직전
-    # 소유자는 공을 잃었다. gains_control만 보면 이 loose-ball 경로가 lock을 우회해
-    # 다음 decision에서 즉시 CONTROL을 다시 제출할 수 있다. Exit hysteresis owner를
-    # 상대 ordinary CONTROL이 가져가는 경우도 같은 loss semantics를 쓴다.
+    # The previous owner has lost the ball even when the opponent's contact only produces a
+    # deflection/miscontrol instead of clean control. Checking only gains_control would let
+    # this loose-ball path skip the lock and resubmit CONTROL at the next decision. An
+    # exit-hysteresis owner taken by an opponent's ordinary CONTROL uses the same semantics.
     lost_to_opponent_contact = (
         raw_contact
         & old_valid
@@ -600,7 +700,7 @@ def resolve_contact_response(
         if response.possession_loss_lock_s > 0.0
         else 0
     )
-    possession_loss_lock = state.players.possession_loss_lock_substeps.at[safe_old].set(
+    possession_loss_lock = set_at(state.players.possession_loss_lock_substeps, safe_old, 
         jnp.where(
             lost_to_opponent_contact,
             jnp.maximum(
@@ -610,22 +710,38 @@ def resolve_contact_response(
             state.players.possession_loss_lock_substeps[safe_old],
         )
     )
-    yellow_cards = state.players.yellow_cards.at[safe_actor].add(
+    window_ticks = loss_ticks + possession_loss_recovery_ticks(response, dt)
+    possession_loss_recovery = set_at(state.players.possession_loss_recovery_substeps, safe_old, 
+        jnp.where(
+            lost_to_opponent_contact & (window_ticks > loss_ticks),
+            jnp.maximum(state.players.possession_loss_recovery_substeps[safe_old], window_ticks),
+            state.players.possession_loss_recovery_substeps[safe_old],
+        )
+    )
+    safe_offender = jnp.clip(contest.foul_actor, 0, player_count - 1)
+    yellow_cards = add_at(state.players.yellow_cards, safe_offender, 
         jnp.where(
             contest.selected & (contest.discipline == DISCIPLINE_YELLOW), 1, 0
         ).astype(jnp.int32)
     )
     yellow = contest.selected & (contest.discipline == DISCIPLINE_YELLOW)
     direct_red = contest.selected & (contest.discipline == DISCIPLINE_RED)
-    second_yellow = yellow & (state.players.yellow_cards[safe_actor] >= 1)
-    sent_off = state.players.sent_off.at[safe_actor].set(
-        state.players.sent_off[safe_actor] | direct_red | second_yellow
+    second_yellow = yellow & (state.players.yellow_cards[safe_offender] >= 1)
+    sent_off = set_at(state.players.sent_off, safe_offender, 
+        state.players.sent_off[safe_offender] | direct_red | second_yellow
     )
+    # Players beaten in an aerial duel cannot touch the ball for the duel window.
+    if contest.duel_lock_substeps is not None:
+        contact_lock = jnp.maximum(
+            contact_lock, contest.duel_lock_substeps.astype(contact_lock.dtype)
+        )
     players = state.players._replace(
         contact_lock_substeps=contact_lock,
         challenge_recovery_substeps=challenge_recovery,
         aerial_recovery_substeps=aerial_recovery,
+        dive_recovery_substeps=dive_recovery,
         possession_loss_lock_substeps=possession_loss_lock,
+        possession_loss_recovery_substeps=possession_loss_recovery,
         yellow_cards=yellow_cards,
         sent_off=sent_off,
     )
@@ -671,7 +787,14 @@ def resolve_contact_response(
 __all__ = [
     "ContactResolution",
     "ContactResponsePhysics",
-    "ControlResponse",
     "resolve_contact_response",
-    "resolve_control_response",
 ]
+
+
+def possession_loss_recovery_ticks(response: "ContactResponsePhysics", dt: float) -> int:
+    """Physics substeps of the post-lock recovery window (0 when off)."""
+    if response.possession_loss_recovery_s <= 0.0:
+        return 0
+    return duration_to_ticks(
+        response.possession_loss_recovery_s, dt, rounding="nearest", minimum=1, maximum=MAX_INT32_TICKS
+    )

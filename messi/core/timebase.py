@@ -1,4 +1,4 @@
-"""물리 tick과 policy control frame의 표준 시간 contract."""
+"""Standard time contract between physics ticks and policy control frames."""
 
 from __future__ import annotations
 
@@ -44,22 +44,22 @@ def duration_to_ticks(
     minimum: int = 0,
     maximum: int | None = None,
 ) -> int:
-    """실제 시간을 지정한 방향의 정수 tick 수로 변환한다."""
+    """Convert real time into an integer tick count, rounding in the given direction."""
 
     if not isinstance(seconds, numbers.Real) or isinstance(seconds, bool):
-        raise TypeError(f"seconds는 bool이 아닌 실수여야 한다: {seconds!r}")
+        raise TypeError(f"seconds must be a non-bool real number: {seconds!r}")
     if not isinstance(tick_seconds, numbers.Real) or isinstance(tick_seconds, bool):
-        raise TypeError(f"tick_seconds는 bool이 아닌 실수여야 한다: {tick_seconds!r}")
+        raise TypeError(f"tick_seconds must be a non-bool real number: {tick_seconds!r}")
     if not _is_finite_real(seconds) or seconds < 0.0:
-        raise ValueError(f"seconds는 유한한 음이 아닌 값이어야 한다: {seconds!r}")
+        raise ValueError(f"seconds must be finite and non-negative: {seconds!r}")
     if not _is_finite_real(tick_seconds) or tick_seconds <= 0.0:
-        raise ValueError(f"tick_seconds는 유한한 양수여야 한다: {tick_seconds!r}")
+        raise ValueError(f"tick_seconds must be finite and positive: {tick_seconds!r}")
     if (
         not isinstance(minimum, numbers.Integral)
         or isinstance(minimum, bool)
         or minimum < 0
     ):
-        raise ValueError(f"minimum은 음이 아닌 정수여야 한다: {minimum!r}")
+        raise ValueError(f"minimum must be a non-negative integer: {minimum!r}")
     minimum = int(minimum)
     if maximum is not None:
         if (
@@ -67,18 +67,18 @@ def duration_to_ticks(
             or isinstance(maximum, bool)
             or maximum < minimum
         ):
-            raise ValueError(f"maximum은 minimum 이상의 정수여야 한다: {maximum!r}")
+            raise ValueError(f"maximum must be an integer not below minimum: {maximum!r}")
         maximum = int(maximum)
 
     try:
         raw_ticks = seconds / tick_seconds
     except (OverflowError, ZeroDivisionError) as exc:
         raise ValueError(
-            "seconds / tick_seconds가 유한한 float 시간 범위를 벗어났다"
+            "seconds / tick_seconds is outside the finite float time range"
         ) from exc
     if not _is_finite_real(raw_ticks):
         raise ValueError(
-            "seconds / tick_seconds는 유한한 float 시간 범위에 있어야 한다: "
+            "seconds / tick_seconds must be in the finite float time range: "
             f"{seconds!r} / {tick_seconds!r}"
         )
 
@@ -105,17 +105,17 @@ def duration_to_ticks(
         if on_represented_boundary:
             ticks = candidate
     else:
-        raise ValueError(f"지원하지 않는 tick rounding mode: {rounding!r}")
+        raise ValueError(f"unsupported tick rounding mode: {rounding!r}")
 
     result = int(max(minimum, ticks))
     if maximum is not None and result > maximum:
-        raise ValueError(f"tick 수 {result}가 지원 상한 {maximum}을 넘는다")
+        raise ValueError(f"tick count {result} exceeds the supported maximum of {maximum} ticks")
     return result
 
 
 @dataclass(frozen=True)
 class Timebase:
-    """physics tick과 policy control frame 사이의 static 관계."""
+    """Static relation between physics ticks and policy control frames."""
 
     dt_phys: float
     control_fps: float
@@ -124,32 +124,32 @@ class Timebase:
 
     def __post_init__(self) -> None:
         if not isinstance(self.dt_phys, numbers.Real) or isinstance(self.dt_phys, bool):
-            raise TypeError(f"dt_phys는 bool이 아닌 실수여야 한다: {self.dt_phys!r}")
+            raise TypeError(f"dt_phys must be a non-bool real number: {self.dt_phys!r}")
         if not isinstance(self.control_fps, numbers.Real) or isinstance(
             self.control_fps, bool
         ):
             raise TypeError(
-                f"control_fps는 bool이 아닌 실수여야 한다: {self.control_fps!r}"
+                f"control_fps must be a non-bool real number: {self.control_fps!r}"
             )
         if not _is_finite_real(self.dt_phys) or self.dt_phys <= 0.0:
-            raise ValueError(f"dt_phys는 유한한 양수여야 한다: {self.dt_phys!r}")
+            raise ValueError(f"dt_phys must be finite and positive: {self.dt_phys!r}")
         represented_dt_phys = np.float32(
             require_float32_representable("dt_phys", self.dt_phys)
         )
         if represented_dt_phys < np.finfo(np.float32).tiny:
-            raise ValueError("dt_phys는 float32 최소 positive normal 이상이어야 한다")
+            raise ValueError("dt_phys must be at least the smallest positive normal float32")
         if self.dt_phys > MAX_PHYSICS_DT_S:
             raise ValueError(
-                "dt_phys는 지원되는 1/30초 outer physics 한도를 넘으면 안 된다: "
+                "dt_phys must not exceed the supported 1/30 s outer physics limit: "
                 f"{self.dt_phys!r}"
             )
         if not math.isfinite(1.0 / float(self.dt_phys)):
             raise ValueError(
-                f"dt_phys가 너무 작아 유한한 physics_fps를 만들 수 없다: {self.dt_phys!r}"
+                f"dt_phys is too small to give a finite physics_fps: {self.dt_phys!r}"
             )
         if not _is_finite_real(self.control_fps) or self.control_fps <= 0.0:
             raise ValueError(
-                f"control_fps는 유한한 양수여야 한다: {self.control_fps!r}"
+                f"control_fps must be finite and positive: {self.control_fps!r}"
             )
         represented_control_fps = np.float32(
             require_float32_representable("control_fps", self.control_fps)
@@ -158,7 +158,7 @@ class Timebase:
         control_tick_product = self.control_fps * self.dt_phys
         if control_tick_product == 0.0 or not _is_finite_real(control_tick_product):
             raise ValueError(
-                "control_fps * dt_phys가 유한한 float 시간 범위를 벗어났다"
+                "control_fps * dt_phys is outside the finite float time range"
             )
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             represented_control_product = represented_control_fps * represented_dt_phys
@@ -166,34 +166,34 @@ class Timebase:
             not np.isfinite(represented_control_product)
             or represented_control_product <= 0.0
         ):
-            raise ValueError("control_fps * dt_phys는 float32에서 유한한 양수여야 한다")
+            raise ValueError("control_fps * dt_phys must be finite and positive in float32")
         substeps_exact = 1.0 / control_tick_product
         if not _is_finite_real(substeps_exact):
-            raise ValueError("control frame당 physics substep 수는 유한해야 한다")
+            raise ValueError("physics substeps per control frame must be finite")
         decimation = round(substeps_exact)
         integer_tolerance = max(1.0e-9, 4.0 * math.ulp(substeps_exact))
         if decimation < 1 or abs(substeps_exact - decimation) > integer_tolerance:
             physics_fps = 1.0 / self.dt_phys
             raise ValueError(
-                f"control_fps={self.control_fps!r}는 dt_phys={self.dt_phys}로 "
-                f"정확히 표현할 수 없다. 지원 rate는 {physics_fps:g} / 양의 정수 Hz다"
+                f"control_fps={self.control_fps!r} cannot be represented exactly with "
+                f"dt_phys={self.dt_phys}. Supported rates are {physics_fps:g} / positive integer Hz"
             )
         if decimation > MAX_INT32_TICKS:
             raise ValueError(
-                f"control frame당 physics substep 수가 int32 contract를 넘는다: {decimation}"
+                f"physics substeps per control frame exceed the int32 contract: {decimation}"
             )
 
         dt_phys = float(self.dt_phys)
         control_fps = float(self.control_fps)
         control_dt = decimation * dt_phys
         if not math.isfinite(control_dt) or control_dt <= 0.0:
-            raise ValueError("계산된 control_dt가 유한한 float 시간 범위를 벗어났다")
+            raise ValueError("computed control_dt is outside the finite float time range")
         represented_control_dt = np.float32(
             require_float32_representable("control_dt", control_dt)
         )
         if represented_control_dt < np.finfo(np.float32).tiny:
             raise ValueError(
-                "control_dt는 float32 최소 positive normal 이상이어야 한다"
+                "control_dt must be at least the smallest positive normal float32"
             )
 
         object.__setattr__(self, "dt_phys", dt_phys)
@@ -226,15 +226,15 @@ class Timebase:
             or isinstance(steps, bool)
             or steps < 0
         ):
-            raise ValueError(f"steps는 음이 아닌 정수여야 한다: {steps!r}")
+            raise ValueError(f"steps must be a non-negative integer: {steps!r}")
         try:
             seconds = int(steps) * self.control_dt
         except OverflowError as exc:
             raise ValueError(
-                "steps * control_dt가 유한한 float 범위를 벗어났다"
+                "steps * control_dt is outside the finite float range"
             ) from exc
         if not math.isfinite(seconds):
-            raise ValueError("steps * control_dt가 유한한 float 범위를 벗어났다")
+            raise ValueError("steps * control_dt is outside the finite float range")
         return seconds
 
     def physics_steps_for(
@@ -260,7 +260,7 @@ def _exact_render_grid(
     *,
     context: str,
 ) -> tuple[float, int, tuple[int, ...]]:
-    """physics substep 끝점에 맞춘 균일 render grid를 반환한다."""
+    """Return a uniform render grid aligned to physics substep end points."""
 
     if (
         not isinstance(fps, numbers.Real)
@@ -268,7 +268,7 @@ def _exact_render_grid(
         or not _is_finite_real(fps)
         or fps <= 0.0
     ):
-        raise ValueError(f"{context} fps는 유한한 양의 실수여야 한다")
+        raise ValueError(f"{context} fps must be a finite positive real number")
     render_fps = float(fps)
     ratio = render_fps / timebase.control_fps
     samples_per_control = round(ratio)
@@ -279,8 +279,8 @@ def _exact_render_grid(
         or timebase.decimation % samples_per_control != 0
     ):
         raise ValueError(
-            f"{context} fps는 control_fps의 정수배이고 sample 수가 physics "
-            "decimation을 정확히 나눠야 한다"
+            f"{context} fps must be an integer multiple of control_fps and its sample "
+            "count must divide the physics decimation exactly"
         )
     stride = timebase.decimation // samples_per_control
     indices = tuple(index * stride - 1 for index in range(1, samples_per_control + 1))

@@ -1,4 +1,4 @@
-"""전체 경기 trajectory를 보존하지 않는 chunked 기록·보고서 집계."""
+"""Chunked recording and report aggregation that does not keep the full match trajectory."""
 
 from __future__ import annotations
 
@@ -33,8 +33,9 @@ from messi.analysis.spatial import (
     SpatialAccumulator,
     TeamShapeAccumulator,
 )
-from messi.analysis.timeline import PossessionTimelineAccumulator
+from messi.analysis.timeline import PossessionTimelineAccumulator, live_chain_teams
 from messi.analysis.release import classify_applied_releases
+from messi.analysis.report_projection import project_report_state
 from messi.control_rollout import (
     _bounded_step_budget,
     _map_independent_matches,
@@ -62,7 +63,7 @@ from messi.environment.episode import (
 
 
 class MatchRecordingChunk(NamedTuple):
-    """한정된 device trajectory와 다음 chunk의 recurrent carry."""
+    """A bounded device trajectory and the recurrent carry for the next chunk."""
 
     final_state: object
     states: object
@@ -78,7 +79,7 @@ class MatchRecordingChunk(NamedTuple):
 
 @dataclass(frozen=True, slots=True)
 class MatchRecording:
-    """전체 trajectory 없이 완성한 경기 기록."""
+    """A completed match recording built without the full trajectory."""
 
     final_state: object
     events: EventStream
@@ -90,7 +91,7 @@ class MatchRecording:
 
 @dataclass(frozen=True, slots=True)
 class MatchRecordingBatch:
-    """독립 경기 batch의 bounded-memory 기록 결과."""
+    """Bounded-memory recording result of a batch of independent matches."""
 
     matches: tuple[MatchRecording, ...]
     chunks: int
@@ -98,7 +99,7 @@ class MatchRecordingBatch:
 
 @dataclass(frozen=True, slots=True)
 class StoredMatchChunk:
-    """GPU에서 회수한 연속 경기 구간과 전체 경기 frame offset."""
+    """A contiguous match segment fetched from the GPU and its whole-match frame offset."""
 
     match_index: int
     frame_offset: int
@@ -106,7 +107,7 @@ class StoredMatchChunk:
 
 
 class InMemoryMatchStore:
-    """전체 host chunk를 보존하는 기본 sink; GPU tensor를 유지하지 않는다."""
+    """Default sink that keeps every host chunk; it holds no GPU tensors."""
 
     def __init__(self) -> None:
         self.chunks: list[StoredMatchChunk] = []
@@ -127,25 +128,33 @@ def make_match_recording_chunk(
     policy_takes_key: bool = False,
     policy_takes_context: bool = False,
     policy_context=None,
+    policy_updates_memory: bool = False,
+    state_profile: str = "auto",
     **transition_kwargs,
 ):
-    """고정 최대 길이 capture kernel을 만들고 선택적으로 policy scalar를 보존한다.
+    """Build a capture kernel with a fixed maximum length and optionally keep policy scalars.
 
-    `policy_takes_key=True`면 frame마다 match key와 절대 control tick에서 만든
-    frame-local PRNG key를 policy에 전달한다. 정책이 stochastic 판단을 쓸 때만 필요하며
-    key를 상태로 보존하지 않는다.
+    With `policy_takes_key=True` the policy receives, each frame, a frame-local PRNG key derived
+    from the match key and the absolute control tick. It is only needed when the policy makes
+    stochastic decisions, and the key is not kept as state. With `policy_updates_memory=True` the
+    policy returns `(output, PolicyMemory)`, and the kernel writes that memory to
+    `state.policy_memory` before the transition (physics does not read it).
     """
     max_steps = _require_max_steps(max_steps)
     if not callable(policy):
-        raise TypeError("policy는 호출 가능해야 한다")
+        raise TypeError("policy must be callable")
     if not isinstance(policy_takes_key, bool):
-        raise TypeError("policy_takes_key는 bool이어야 한다")
+        raise TypeError("policy_takes_key must be a bool")
     if not isinstance(policy_takes_context, bool):
-        raise TypeError("policy_takes_context는 bool이어야 한다")
+        raise TypeError("policy_takes_context must be a bool")
     if policy_takes_context and policy_context is None:
-        raise ValueError("policy_takes_context=True이면 기본 policy_context가 필요하다")
+        raise ValueError("policy_takes_context=True requires a default policy_context")
     if not isinstance(policy_returns_telemetry, bool):
-        raise TypeError("policy_returns_telemetry는 bool이어야 한다")
+        raise TypeError("policy_returns_telemetry must be a bool")
+    if not isinstance(policy_updates_memory, bool):
+        raise TypeError("policy_updates_memory must be a bool")
+    if state_profile not in ("auto", "full", "report"):
+        raise ValueError("state_profile must be 'auto', 'full', or 'report'")
     transition_kwargs = dict(transition_kwargs)
     field_half_extent = require_float32_field_half_extent(
         transition_kwargs.get("field_half_extent", (52.5, 34.0))
@@ -168,7 +177,7 @@ def make_match_recording_chunk(
     ) -> MatchRecordingChunk:
         validate_prng_key(match_key, name="match_key")
         if not isinstance(setup, MatchSetup):
-            raise TypeError("setup은 MatchSetup이어야 한다")
+            raise TypeError("setup must be a MatchSetup")
         safe_budget = _bounded_step_budget(step_budget, max_steps=max_steps)
         initial_status = match_status(
             initial_state, roster, config=match_config, timebase=timebase
@@ -202,6 +211,9 @@ def make_match_recording_chunk(
                     if policy_takes_key
                     else policy(state, roster)
                 )
+            if policy_updates_memory:
+                policy_output, memory = policy_output
+                state = state._replace(policy_memory=memory)
             if policy_returns_telemetry:
                 action, policy_telemetry = policy_output
             else:
@@ -220,7 +232,10 @@ def make_match_recording_chunk(
             )
             next_done = done | (active & transition.done)
             return (transition.state, next_done), (
-                transition.state,
+                (
+                    project_report_state(transition.state)
+                    if state_profile == "report" else transition.state
+                ),
                 action,
                 policy_telemetry,
                 control.receipt,
@@ -251,16 +266,34 @@ def make_match_recording_chunk(
         )
 
     capture_chunk.max_steps = max_steps
-    capture_chunk.output_profile = "bounded-match-recording"
+    capture_chunk.output_profile = (
+        "compact-match-report" if state_profile == "report"
+        else "bounded-match-recording"
+    )
+    capture_chunk.state_profile = state_profile
     capture_chunk.match_config = match_config
     capture_chunk.timebase = timebase
     capture_chunk.field_half_extent = field_half_extent
     capture_chunk.policy_takes_context = policy_takes_context
+    if state_profile == "auto":
+        capture_chunk.report_state_kernel = make_match_recording_chunk(
+            max_steps,
+            policy,
+            match_config=match_config,
+            timebase=timebase,
+            policy_returns_telemetry=policy_returns_telemetry,
+            policy_takes_key=policy_takes_key,
+            policy_takes_context=policy_takes_context,
+            policy_context=policy_context,
+            policy_updates_memory=policy_updates_memory,
+            state_profile="report",
+            **transition_kwargs,
+        )
     return capture_chunk
 
 
 class MatchReportAccumulator:
-    """Chunk output을 sparse event와 O(1) report 통계로 축약한다."""
+    """Reduce chunk output to sparse events and O(1) report statistics."""
 
     def __init__(
         self,
@@ -288,9 +321,9 @@ class MatchReportAccumulator:
         self._control_dt_s = float(timebase.control_dt)
         extent = np.asarray(field_half_extent, dtype=np.float64)
         if extent.shape != (2,) or not np.all(np.isfinite(extent)):
-            raise ValueError("field_half_extent는 유한한 (2,) 값이어야 한다")
+            raise ValueError("field_half_extent must be finite with shape (2,)")
         if np.any(extent <= 0.0):
-            raise ValueError("field_half_extent는 양수여야 한다")
+            raise ValueError("field_half_extent must be positive")
         self._goal_line_x = float(extent[0])
         self._pass_window_frames = timebase.control_steps_for(15.0 * 60.0, minimum=1)
         self._frames = 0
@@ -299,6 +332,8 @@ class MatchReportAccumulator:
         self._intent = np.zeros(ACTION_INTENT_COUNT, dtype=np.int64)
         self._team_intent = np.zeros((2, ACTION_INTENT_COUNT), dtype=np.int64)
         self._possession = np.zeros(2, dtype=np.int64)
+        self._live_chain = np.zeros(2, dtype=np.int64)
+        self._chain_team = -1
         self._team_distance = np.zeros(2, dtype=np.float64)
         self._player_distance = np.zeros(self._team.size, dtype=np.float64)
         self._ball_distance = 0.0
@@ -343,16 +378,16 @@ class MatchReportAccumulator:
         self._policy_overload_pass_team: dict[int, int] = {}
 
     def update_roster(self, roster) -> None:
-        """다음 chunk 전에 fixed slot의 새 identity generation을 연다."""
+        """Open a new identity generation for a fixed slot before the next chunk."""
         player_id, team, is_goalkeeper = jax.device_get(
             (roster.player_id, roster.team_id, roster.is_goalkeeper)
         )
         player_id = np.asarray(player_id, dtype=np.int32)
         team = np.asarray(team, dtype=np.int32)
         if player_id.shape != self._player_id.shape or team.shape != self._team.shape:
-            raise ValueError("roster player축은 recording 중 바뀔 수 없다")
+            raise ValueError("roster player axis cannot change during recording")
         if not np.array_equal(team, self._team):
-            raise ValueError("roster team_id는 recording 중 바뀔 수 없다")
+            raise ValueError("roster team_id cannot change during recording")
         changed = player_id != self._player_id
         host_roster = roster._replace(
             team_id=team,
@@ -376,7 +411,7 @@ class MatchReportAccumulator:
             ] = 0.0
 
     def seed_state(self, state) -> None:
-        """첫 post-step chunk 전의 초기 위치를 host distance carry에 넣는다."""
+        """Put initial positions before the first post-step chunk into the host distance carry."""
 
         position, active, ball_position, layout_ready, half_end = jax.device_get(
             (
@@ -392,17 +427,17 @@ class MatchReportAccumulator:
     def _seed_positions(
         self, position, active, ball_position, layout_ready=False, half_end=-1
     ) -> None:
-        """Device에서 한 번 회수한 batch position view를 seed한다."""
+        """Seed a batch position view fetched once from the device."""
 
         if self._frames != 0 or self._previous_player_position is not None:
-            raise RuntimeError("seed_state는 첫 chunk 전에 한 번만 호출할 수 있다")
+            raise RuntimeError("seed_state can be called only once, before the first chunk")
         position = np.asarray(position)
         active = np.asarray(active, dtype=bool)
         ball_position = np.asarray(ball_position)
         if position.shape != (self._team.size, 2):
-            raise ValueError("initial state player축은 roster와 같아야 한다")
+            raise ValueError("initial state player axis must match the roster")
         if active.shape != self._team.shape or ball_position.shape != (3,):
-            raise ValueError("initial state의 active/ball position shape가 잘못됐다")
+            raise ValueError("initial state active/ball position shape is invalid")
         self._previous_player_position = position.copy()
         self._previous_player_active = active.copy()
         self._previous_player_generation = self._player_generation.copy()
@@ -470,7 +505,7 @@ class MatchReportAccumulator:
         self._add_host(jax.device_get(chunk))
 
     def _add_host(self, host: MatchRecordingChunk) -> None:
-        """이미 회수한 NumPy chunk의 PyTree를 다시 device_get하지 않는다."""
+        """Do not device_get again a PyTree of an already fetched NumPy chunk."""
         count = int(np.asarray(host.steps_executed))
         if count <= 0:
             return
@@ -519,9 +554,13 @@ class MatchReportAccumulator:
             self._team[safe_owner],
             -1,
         )
+        chain_team, self._chain_team = live_chain_teams(
+            states, self._team, self._chain_team
+        )
         for team_index in range(2):
             self._possession[team_index] += np.count_nonzero(owner_team == team_index)
-        self._possession_timeline.add(owner_team)
+            self._live_chain[team_index] += np.count_nonzero(chain_team == team_index)
+        self._possession_timeline.add(owner_team, chain_team)
 
         telemetry = jax.tree.map(
             lambda value: np.asarray(value)[:count], host.policy_telemetry
@@ -589,9 +628,9 @@ class MatchReportAccumulator:
             ball_reset = ball_event_reset | ((half_end[1:] >= 0) & (half_end[:-1] < 0))
             ball_step_distance = np.linalg.norm(np.diff(ball_position, axis=0), axis=-1)
             self._ball_distance += float(np.sum(ball_step_distance[~ball_reset]))
-        # 작은 carry view가 이전 batch chunk의 원본 buffer를 붙잡지 않게 한다.
+        # Keep the small carry view from holding on to the original buffer of the previous batch chunk.
         self._previous_player_position = np.asarray(states.players.position[-1]).copy()
-        self._previous_player_active = np.asarray(states.players.active[-1])
+        self._previous_player_active = np.asarray(states.players.active[-1]).copy()
         self._previous_player_generation = self._player_generation.copy()
         self._previous_ball_position = np.asarray(states.ball.position[-1]).copy()
         self._previous_restart_layout_ready = bool(states.restart_layout_ready[-1])
@@ -631,7 +670,7 @@ class MatchReportAccumulator:
         )
 
     def invariant_report(self) -> MatchInvariantReport:
-        """현재까지 누적한 long-match invariant 결과를 반환한다."""
+        """Return the long-match invariant results accumulated so far."""
         return self._invariants.finish()
 
     def finish(self, final_state) -> MatchReport:
@@ -710,6 +749,13 @@ class MatchReportAccumulator:
             possession_share=tuple(
                 float(value) / controlled for value in self._possession
             ),
+            live_chain_possession_frames=tuple(
+                int(value) for value in self._live_chain
+            ),
+            live_chain_possession_share=tuple(
+                float(value) / max(int(np.sum(self._live_chain)), 1)
+                for value in self._live_chain
+            ),
             team_distance_m=tuple(float(value) for value in self._team_distance),
             player_distance_m=tuple(float(value) for value in self._player_distance),
             ball_distance_m=self._ball_distance,
@@ -749,7 +795,7 @@ class MatchReportAccumulator:
 
 
 def _trim_host_chunk(chunk: MatchRecordingChunk) -> MatchRecordingChunk:
-    """Padding frame을 제거하되 다음 chunk carry인 final state는 보존한다."""
+    """Drop padding frames but keep the final state, which is the next chunk's carry."""
     count = int(np.asarray(chunk.steps_executed))
     return MatchRecordingChunk(
         final_state=chunk.final_state,
@@ -767,6 +813,13 @@ def _trim_host_chunk(chunk: MatchRecordingChunk) -> MatchRecordingChunk:
     )
 
 
+def _select_recording_kernel(chunk_kernel: Callable, *, custom_sink: bool) -> Callable:
+    """Keep full states for trajectory consumers; otherwise transfer report fields."""
+    if getattr(chunk_kernel, "state_profile", "full") == "auto" and not custom_sink:
+        return chunk_kernel.report_state_kernel
+    return chunk_kernel
+
+
 def record_match(
     chunk_kernel: Callable,
     initial_state,
@@ -778,18 +831,23 @@ def record_match(
     chunk_sink: Callable[[int, int, MatchRecordingChunk], None] | None = None,
     policy_context=None,
 ) -> MatchRecording:
-    """Compiled chunk kernel을 반복해 bounded-memory 경기 기록을 완성한다."""
+    """Repeat the compiled chunk kernel to complete a bounded-memory match recording."""
+    chunk_kernel = _select_recording_kernel(
+        chunk_kernel, custom_sink=chunk_sink is not None
+    )
     if isinstance(maximum_steps, bool) or not isinstance(maximum_steps, int):
-        raise TypeError("maximum_steps는 정수여야 한다")
+        raise TypeError("maximum_steps must be an integer")
     if maximum_steps <= 0:
-        raise ValueError("maximum_steps는 양수여야 한다")
+        raise ValueError("maximum_steps must be positive")
     chunk_size = getattr(chunk_kernel, "max_steps", None)
     if not isinstance(chunk_size, int) or chunk_size <= 0:
-        raise TypeError("chunk_kernel은 make_match_recording_chunk 결과여야 한다")
+        raise TypeError("chunk_kernel must be a make_match_recording_chunk result")
     if policy_context is not None and not getattr(
         chunk_kernel, "policy_takes_context", False
     ):
-        raise TypeError("이 chunk_kernel은 policy_context를 받지 않는다")
+        raise TypeError("this chunk_kernel does not take policy_context")
+    if chunk_sink is not None and getattr(chunk_kernel, "state_profile", "full") == "report":
+        raise ValueError("chunk_sink requires a full-state recording kernel")
     compiled_chunk = jax.jit(chunk_kernel)
     accumulator = MatchReportAccumulator(
         roster,
@@ -837,12 +895,12 @@ def record_match(
 
 
 def _validate_recording_batch_inputs(initial_states, match_keys, **trees) -> int:
-    """모든 recording 입력 PyTree가 같은 leading match축을 갖는지 확인한다."""
+    """Check that every recording input PyTree has the same leading match axis."""
 
     control_tick = initial_states.control_tick
     if control_tick.ndim != 1 or control_tick.shape[0] <= 0:
         raise ValueError(
-            "initial_states는 비어 있지 않은 선두 match batch축을 가져야 한다"
+            "initial_states must have a non-empty leading match batch axis"
         )
     batch_size = int(control_tick.shape[0])
 
@@ -850,7 +908,7 @@ def _validate_recording_batch_inputs(initial_states, match_keys, **trees) -> int
         for leaf in jax.tree.leaves(tree):
             if leaf.ndim < 1 or leaf.shape[0] != batch_size:
                 raise ValueError(
-                    f"{name}의 모든 leaf 선두 batch축은 initial_states와 같아야 한다"
+                    f"{name} must have every leaf's leading batch axis equal to initial_states"
                 )
 
     validate("initial_states", initial_states)
@@ -878,7 +936,7 @@ def _cached_batch_recording_kernel(chunk_kernel):
 
 
 class _ParallelMatchProcessor:
-    """CPU worker에서 한 경기의 report와 선택적 추가 집계 carry를 유지한다."""
+    """Keep one match's report and an optional extra aggregation carry in a CPU worker."""
 
     def __init__(self, index, payload):
         self.accumulator = MatchReportAccumulator(
@@ -927,49 +985,71 @@ def record_match_batch(
     policy_contexts=None,
     prefetch_next_chunk: bool = False,
     host_workers: int = 0,
+    host_transport: str = "auto",
     host_sink_factory: Callable | None = None,
     host_sink_result: Callable | None = None,
 ) -> MatchRecordingBatch:
-    """독립 경기 batch를 기록하고 선택적으로 CPU process별로 host 집계를 분산한다.
+    """Record a batch of independent matches and optionally spread host aggregation over CPU processes.
 
-    ``host_workers=0``은 기존 순차 경로다. 양수이면 경기별 고정 worker를 사용하고
-    요청 수를 batch와 허용 CPU core 수로 제한한다. 한 chunk의 집계가 끝나기 전
-    다음 host chunk를 전달하지 않는다. 기존 ``chunk_sink``는 parent에서 순차 호출한다.
-    무거운 추가 집계는 import 가능한 ``host_sink_factory(index, payload)``로 전달한다.
-    Payload의 state/roster는 NumPy PyTree이며 timebase와 field_half_extent를 포함한다.
-    추가 processor의 ``process(offset, chunk)``와 ``finish(recording)``를 worker에서
-    호출하고, 최종 결과는 parent의 ``host_sink_result(index, value)``에 순서대로 전달한다.
+    ``host_workers=0`` is the sequential path. A positive value uses a fixed worker per match and
+    caps the request at the batch size and the allowed CPU cores. The next host chunk is not passed
+    on until aggregation of the current chunk finishes. ``chunk_sink`` is called sequentially in the parent.
+    Heavy extra aggregation is passed as an importable ``host_sink_factory(index, payload)``.
+    The payload state/roster is a NumPy PyTree and includes the timebase and field_half_extent.
+    The extra processor's ``process(offset, chunk)`` and ``finish(recording)`` run in the worker,
+    and the final results are passed in order to the parent's ``host_sink_result(index, value)``.
     """
+    chunk_kernel = _select_recording_kernel(
+        chunk_kernel,
+        custom_sink=chunk_sink is not None or host_sink_factory is not None,
+    )
     if isinstance(host_workers, bool) or not isinstance(host_workers, int):
-        raise TypeError("host_workers는 정수여야 한다")
+        raise TypeError("host_workers must be an integer")
     if host_workers < 0:
-        raise ValueError("host_workers는 음수일 수 없다")
+        raise ValueError("host_workers cannot be negative")
+    if host_transport not in ("pipe", "shared", "auto"):
+        raise ValueError("host_transport must be 'pipe', 'shared', or 'auto'")
+    if host_transport == "shared" and host_workers == 0:
+        raise ValueError("shared host transport requires host_workers > 0")
+    if host_transport == "shared" and host_sink_factory is not None:
+        raise ValueError("shared host transport does not support custom host sinks")
+    if host_transport == "auto" and (
+        host_sink_factory is not None
+        or getattr(chunk_kernel, "state_profile", "full") != "report"
+        or not hasattr(os, "memfd_create")
+    ):
+        host_transport = "pipe"
     if (host_sink_factory is None) != (host_sink_result is None):
-        raise ValueError("host_sink_factory와 host_sink_result를 함께 제공해야 한다")
+        raise ValueError("host_sink_factory and host_sink_result must be given together")
     if host_sink_factory is not None and (
         not callable(host_sink_factory) or not callable(host_sink_result)
     ):
-        raise TypeError("host sink factory와 result는 callable이어야 한다")
+        raise TypeError("host sink factory and result must be callable")
+    if (
+        getattr(chunk_kernel, "state_profile", "full") == "report"
+        and (chunk_sink is not None or host_sink_factory is not None)
+    ):
+        raise ValueError("custom sinks require a full-state recording kernel")
     kwargs = dict(chunk_sink=chunk_sink, policy_contexts=policy_contexts,
                   prefetch_next_chunk=prefetch_next_chunk)
     if host_workers == 0:
         if host_sink_factory is not None:
-            raise ValueError("병렬 host sink에는 양수 host_workers가 필요하다")
+            raise ValueError("a parallel host sink needs a positive host_workers")
         return _record_match_batch_impl(chunk_kernel, initial_states, rosters, match_keys,
                                        setups, maximum_steps, **kwargs)
     if os.name != "posix":
-        raise RuntimeError("병렬 host 집계는 현재 POSIX에서만 지원한다")
+        raise RuntimeError("parallel host aggregation is currently supported only on POSIX")
     if isinstance(maximum_steps, bool) or not isinstance(maximum_steps, int):
-        raise TypeError("maximum_steps는 정수여야 한다")
+        raise TypeError("maximum_steps must be an integer")
     if maximum_steps <= 0:
-        raise ValueError("maximum_steps는 양수여야 한다")
+        raise ValueError("maximum_steps must be positive")
     if type(prefetch_next_chunk) is not bool:
-        raise TypeError("prefetch_next_chunk는 bool이어야 한다")
+        raise TypeError("prefetch_next_chunk must be a bool")
     chunk_size = getattr(chunk_kernel, "max_steps", None)
     if not isinstance(chunk_size, int) or chunk_size <= 0:
-        raise TypeError("chunk_kernel은 make_match_recording_chunk 결과여야 한다")
+        raise TypeError("chunk_kernel must be a make_match_recording_chunk result")
     if policy_contexts is not None and not getattr(chunk_kernel, "policy_takes_context", False):
-        raise TypeError("이 chunk_kernel은 policy_contexts를 받지 않는다")
+        raise TypeError("this chunk_kernel does not take policy_contexts")
     contexts = {} if policy_contexts is None else {"policy_contexts": policy_contexts}
     batch_size = _validate_recording_batch_inputs(
         initial_states, match_keys, rosters=rosters, setups=setups, **contexts,
@@ -992,7 +1072,8 @@ def record_match_batch(
     }
     available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     with HostEvaluationPool(min(host_workers, batch_size, available),
-                            _make_parallel_match_processor, payloads) as pool:
+                            _make_parallel_match_processor, payloads,
+                            transport=host_transport) as pool:
         return _record_match_batch_impl(
             chunk_kernel, initial_states, rosters, match_keys, setups, maximum_steps,
             _host_pool=pool, _host_rosters=host_rosters,
@@ -1017,23 +1098,23 @@ def _record_match_batch_impl(
 ) -> MatchRecordingBatch:
     """Repeat batched chunks and keep per-match statistics on the host.
 
-    ``prefetch_next_chunk``는 현재 host chunk의 sink 처리를 시작하기 전에 다음 device
-    chunk를 enqueue한다. JAX dispatch의 비동기 실행만 이용하며 host chunk를 추가로
-    보관하거나 sink 호출 순서를 바꾸지 않는다.
+    ``prefetch_next_chunk`` enqueues the next device chunk before sink processing of the current
+    host chunk starts. It only uses JAX's asynchronous dispatch; it keeps no extra host chunks
+    and does not change the order of sink calls.
     """
     if isinstance(maximum_steps, bool) or not isinstance(maximum_steps, int):
-        raise TypeError("maximum_steps는 정수여야 한다")
+        raise TypeError("maximum_steps must be an integer")
     if maximum_steps <= 0:
-        raise ValueError("maximum_steps는 양수여야 한다")
+        raise ValueError("maximum_steps must be positive")
     if type(prefetch_next_chunk) is not bool:
-        raise TypeError("prefetch_next_chunk는 bool이어야 한다")
+        raise TypeError("prefetch_next_chunk must be a bool")
     chunk_size = getattr(chunk_kernel, "max_steps", None)
     if not isinstance(chunk_size, int) or chunk_size <= 0:
-        raise TypeError("chunk_kernel은 make_match_recording_chunk 결과여야 한다")
+        raise TypeError("chunk_kernel must be a make_match_recording_chunk result")
     if policy_contexts is not None and not getattr(
         chunk_kernel, "policy_takes_context", False
     ):
-        raise TypeError("이 chunk_kernel은 policy_contexts를 받지 않는다")
+        raise TypeError("this chunk_kernel does not take policy_contexts")
     context_trees = (
         {} if policy_contexts is None else {"policy_contexts": policy_contexts}
     )
@@ -1152,8 +1233,8 @@ def _record_match_batch_impl(
         chunks += 1
         if not np.any(host_steps > 0):
             break
-    # 마지막 chunk를 위에서 이미 host로 한 번 복사했다. 같은 batched final State를
-    # 다시 device_get하지 않고 그 결과를 보고서와 최종 반환값에 재사용한다.
+    # The last chunk was already copied to the host once above. Reuse that result for the report
+    # and the final return value instead of device_get-ing the same batched final State again.
     host_states = host_result.final_state
     if _host_pool is not None:
         finished = _host_pool.finish()

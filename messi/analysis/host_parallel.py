@@ -1,15 +1,16 @@
-"""내부용 CPU host 집계 worker. 신뢰한 로컬 객체만 Connection으로 전달한다.
+"""Internal CPU host aggregation workers. Only trusted local objects are passed over a Connection.
 
-GPU backend가 초기화된 parent를 fork하지 않는다. factory(index, initial)는 import
-가능한 module-level callable이며 process(offset, chunk), finish()를 가진 객체를 만든다.
-한 process_batch가 끝날 때까지 다음 batch는 허용하지 않는다. 원 closure sink는 이
-backend가 실행하지 않으며 호출자가 별도 순차 경로로 유지해야 한다.
+The parent with an initialized GPU backend is never forked. factory(index, initial) is an importable
+module-level callable that builds an object with process(offset, chunk) and finish().
+The next batch is not accepted until one process_batch finishes. This backend does not run the original
+closure sink; the caller must keep it on a separate sequential path.
 """
 
 import argparse
 import importlib
 import math
 from multiprocessing.connection import Connection
+from multiprocessing import reduction
 import os
 import socket
 import subprocess
@@ -18,14 +19,20 @@ import tempfile
 import threading
 import traceback
 
+from messi.analysis._shared_chunks import pack_shared_chunks, unpack_shared_chunks
+
+
+_MAX_SHARED_GROUP_BYTES = 256 * 1024 * 1024
+_MIN_AUTO_SHARED_GROUP_BYTES = 8 * 1024 * 1024
+
 
 class HostWorkerError(RuntimeError):
-    """CPU worker의 예외·비정상 종료·응답 timeout."""
+    """CPU worker exception, abnormal exit or response timeout."""
 
 
 def _integer(value, name):
     if type(value) is not int or value < 0:
-        raise ValueError(f"{name}은 음이 아닌 Python int여야 한다")
+        raise ValueError(f"{name} must be a non-negative Python int")
     return value
 
 
@@ -40,35 +47,40 @@ def _factory_reference(factory):
     module = getattr(factory, '__module__', None)
     name = getattr(factory, '__qualname__', None)
     if not callable(factory) or not module or module == '__main__' or not name or '<' in name:
-        raise TypeError('factory는 import 가능한 module-level callable이어야 한다')
+        raise TypeError('factory must be an importable module-level callable')
     if _resolve(module, name) is not factory:
-        raise TypeError('factory import identity 불일치')
+        raise TypeError('factory import identity mismatch')
     return module, name
 
 
 class HostEvaluationPool:
-    """경기 index % workers에 고정 배정하는 bounded 동기 host backend.
+    """Bounded synchronous host backend that pins each match to worker index % workers.
 
-    initial_by_match와 chunk는 pickle 가능한 신뢰된 CPU 객체여야 한다. worker 수는
-    경기 수 이하로 제한한다. in-flight 입력은 한 chunk batch뿐이며 processor의 누적
-    보존량은 caller 책임이다. 결과가 거대하면 그 결과 전송 메모리도 추가로 필요하다.
+    initial_by_match and chunks must be picklable trusted CPU objects. The worker count is
+    limited to the match count. Only one chunk batch is in flight; the processor's accumulated
+    retention is the caller's responsibility. Very large results also need memory for their transfer.
     """
 
-    def __init__(self, worker_count, factory, initial_by_match, *, timeout_s=300.0):
+    def __init__(self, worker_count, factory, initial_by_match, *,
+                 timeout_s=300.0, transport='pipe'):
         if os.name != 'posix' or not hasattr(os, 'sched_getaffinity'):
-            raise NotImplementedError('host worker는 POSIX CPU affinity/pass_fds 환경만 지원한다')
+            raise NotImplementedError('host workers only support POSIX CPU affinity/pass_fds environments')
         _integer(worker_count, 'worker_count')
         if worker_count == 0 or not isinstance(initial_by_match, dict) or not initial_by_match:
-            raise ValueError('양의 worker 수와 비어 있지 않은 경기 초기값 dict가 필요하다')
+            raise ValueError('a positive worker count and a non-empty dict of match initial values are required')
         for index in initial_by_match:
             _integer(index, 'match index')
         if worker_count > len(initial_by_match):
-            raise ValueError('worker 수는 경기 수를 초과할 수 없다')
+            raise ValueError('worker count cannot exceed the match count')
         cpus = sorted(os.sched_getaffinity(0))
         if worker_count > len(cpus):
-            raise ValueError('worker 수는 parent 허용 CPU 수를 초과할 수 없다')
+            raise ValueError('worker count cannot exceed the CPUs allowed for the parent')
         if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise ValueError('timeout_s는 유한 양수여야 한다')
+            raise ValueError('timeout_s must be a finite positive number')
+        if transport not in ('pipe', 'shared', 'auto'):
+            raise ValueError("transport must be 'pipe', 'shared', or 'auto'")
+        if transport in ('shared', 'auto') and not hasattr(os, 'memfd_create'):
+            raise NotImplementedError('shared host transport requires Linux memfd')
         module, name = _factory_reference(factory)
         self._workers = []
         self._indices = set(initial_by_match)
@@ -77,6 +89,7 @@ class HostEvaluationPool:
         self._closed = False
         self._timeout = float(timeout_s)
         self.worker_count = worker_count
+        self.transport = transport
         self.worker_cpus = tuple(cpus[:worker_count])
         env = dict(os.environ, CUDA_VISIBLE_DEVICES='', JAX_PLATFORMS='cpu',
                    OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1',
@@ -89,7 +102,7 @@ class HostEvaluationPool:
                 log = tempfile.TemporaryFile()
                 try:
                     child_env = dict(env, MESSI_HOST_WORKER_CPU=str(self.worker_cpus[shard]))
-                    # package import보다 먼저 pin한다. preexec_fn/fork 상태 복제를 쓰지 않는다.
+                    # Pin before the package import. Do not rely on preexec_fn/fork state copying.
                     bootstrap = (
                         "import os,runpy,sys; "
                         "os.sched_setaffinity(0,{int(os.environ['MESSI_HOST_WORKER_CPU'])}); "
@@ -124,7 +137,7 @@ class HostEvaluationPool:
     def _receive(self, worker):
         process, connection, log = worker
         if not connection.poll(self._timeout):
-            raise HostWorkerError(f'worker {process.pid} 응답 timeout')
+            raise HostWorkerError(f'worker {process.pid} response timeout')
         try:
             status, payload = connection.recv()
         except (EOFError, OSError) as error:
@@ -132,18 +145,18 @@ class HostEvaluationPool:
             size = log.tell()
             log.seek(max(0, size - 4096))
             detail = log.read().decode(errors='replace')
-            raise HostWorkerError(f'worker {process.pid} 연결 종료: {detail}') from error
+            raise HostWorkerError(f'worker {process.pid} connection closed: {detail}') from error
         if status != 'ok':
-            raise HostWorkerError(f'worker {process.pid} 실패:\n{payload}')
+            raise HostWorkerError(f'worker {process.pid} failed:\n{payload}')
         return payload
 
     def process_batch(self, entries):
-        """[(match_index, offset, host_chunk)] → {index: process 반환값}."""
+        """[(match_index, offset, host_chunk)] → {index: process return value}."""
         if not self._lock.acquire(blocking=False):
-            raise RuntimeError('동시에 두 chunk batch를 제출할 수 없다')
+            raise RuntimeError('cannot submit two chunk batches at once')
         try:
             if self._closed:
-                raise RuntimeError('닫힌 host pool')
+                raise RuntimeError('host pool is closed')
             entries = list(entries)
             seen, offsets = set(), dict(self._offsets)
             groups = [[] for _ in self._workers]
@@ -151,28 +164,49 @@ class HostEvaluationPool:
                 _integer(index, 'match index')
                 _integer(offset, 'offset')
                 if index not in self._indices or index in seen:
-                    raise ValueError('미등록 경기 또는 batch 내 중복 경기')
+                    raise ValueError('unregistered match or duplicate match within the batch')
                 if index in offsets and offset <= offsets[index]:
-                    raise ValueError('경기 chunk offset은 엄격히 증가해야 한다')
+                    raise ValueError('match chunk offsets must be strictly increasing')
                 seen.add(index)
                 offsets[index] = offset
                 groups[index % self.worker_count].append((index, offset, chunk))
             pending = []
+            shared = []
             try:
                 for worker, group in zip(self._workers, groups, strict=True):
                     if group:
-                        worker[1].send(('process', group))
+                        packed = (
+                            pack_shared_chunks(
+                                group,
+                                byte_limit=_MAX_SHARED_GROUP_BYTES,
+                                min_bytes=(
+                                    _MIN_AUTO_SHARED_GROUP_BYTES
+                                    if self.transport == 'auto' else 0
+                                ),
+                            ) if self.transport != 'pipe' else None
+                        )
+                        if packed is None:
+                            worker[1].send(('process', group))
+                        else:
+                            fd, mapping, size, rows = packed
+                            shared.append((fd, mapping))
+                            worker[1].send(('process_shared', size, rows))
+                            reduction.send_handle(worker[1], fd, worker[0].pid)
                         pending.append(worker)
                 result = {}
                 for worker in pending:
                     result.update(self._receive(worker))
                 if set(result) != seen:
-                    raise HostWorkerError('worker 결과의 경기 coverage 불일치')
+                    raise HostWorkerError('worker result match coverage mismatch')
                 self._offsets = offsets
                 return result
             except BaseException:
                 self.close()
                 raise
+            finally:
+                for fd, mapping in shared:
+                    mapping.close()
+                    os.close(fd)
         except BaseException:
             self.close()
             raise
@@ -180,12 +214,12 @@ class HostEvaluationPool:
             self._lock.release()
 
     def finish(self):
-        """경기별 finish 결과를 모은 뒤 모든 worker를 종료한다."""
+        """Collect per-match finish results, then shut down all workers."""
         if not self._lock.acquire(blocking=False):
-            raise RuntimeError('chunk 처리 중 finish할 수 없다')
+            raise RuntimeError('cannot finish while a chunk is being processed')
         try:
             if self._closed:
-                raise RuntimeError('닫힌 host pool')
+                raise RuntimeError('host pool is closed')
             try:
                 for _, connection, _ in self._workers:
                     connection.send(('finish',))
@@ -193,7 +227,7 @@ class HostEvaluationPool:
                 for worker in self._workers:
                     result.update(self._receive(worker))
                 if set(result) != self._indices:
-                    raise HostWorkerError('worker finish 경기 coverage 불일치')
+                    raise HostWorkerError('worker finish match coverage mismatch')
                 return result
             finally:
                 self.close()
@@ -201,7 +235,7 @@ class HostEvaluationPool:
             self._lock.release()
 
     def close(self):
-        """자신이 만든 worker만 종료한다. 반복 호출은 안전하다."""
+        """Shut down only the workers this pool created. Safe to call repeatedly."""
         if self._closed:
             return
         self._closed = True
@@ -228,14 +262,14 @@ class HostEvaluationPool:
 
 def _worker(fd):
     if os.environ.get('JAX_PLATFORMS') != 'cpu' or os.environ.get('CUDA_VISIBLE_DEVICES') != '':
-        raise RuntimeError('host worker는 GPU를 노출할 수 없다')
+        raise RuntimeError('host workers must not expose a GPU')
     if os.sched_getaffinity(0) != {int(os.environ['MESSI_HOST_WORKER_CPU'])}:
-        raise RuntimeError('host worker의 단일 CPU affinity 불일치')
+        raise RuntimeError('host worker single-CPU affinity mismatch')
     connection = Connection(fd)
     try:
         command, module, name, initial = connection.recv()
         if command != 'initialize':
-            raise ValueError('worker 초기화 순서 불일치')
+            raise ValueError('worker initialization order mismatch')
         factory = _resolve(module, name)
         processors = {index: factory(index, value) for index, value in initial}
         connection.send(('ok', None))
@@ -245,11 +279,21 @@ def _worker(fd):
                 result = {index: processors[index].process(offset, chunk)
                           for index, offset, chunk in message[1]}
                 connection.send(('ok', result))
+            elif message[0] == 'process_shared':
+                fd = reduction.recv_handle(connection)
+                mapping, group = unpack_shared_chunks(fd, message[1], message[2])
+                try:
+                    result = {index: processors[index].process(offset, chunk)
+                              for index, offset, chunk in group}
+                finally:
+                    del group
+                    mapping.close()
+                connection.send(('ok', result))
             elif message[0] == 'finish':
                 connection.send(('ok', {index: p.finish() for index, p in processors.items()}))
                 break
             else:
-                raise ValueError('알 수 없는 worker command')
+                raise ValueError('unknown worker command')
     except EOFError:
         pass
     except BaseException:

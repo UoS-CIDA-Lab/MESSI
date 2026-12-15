@@ -1,4 +1,4 @@
-"""정규화된 continuous action box의 가역적 mapping."""
+"""Invertible mapping of the normalized continuous action box."""
 
 from __future__ import annotations
 
@@ -9,21 +9,21 @@ import jax.numpy as jnp
 
 
 class RadialControl(NamedTuple):
-    """2축 command를 unit direction과 등방성 power로 분리한 값."""
+    """Two-axis command split into a unit direction and an isotropic power."""
 
     direction: jax.Array
     power: jax.Array
 
 
 def _nonzero_l2(vector: jax.Array) -> jax.Array:
-    """0에서는 유한한 값을 유지하고 나머지는 정확한 L2 norm을 반환한다."""
+    """Exact L2 norm that stays finite at 0."""
 
     squared = jnp.sum(vector * vector, axis=-1, keepdims=True)
     return jnp.sqrt(squared + (squared == 0.0).astype(vector.dtype))
 
 
 def linf_radial_decode(vector: jax.Array) -> RadialControl:
-    """`[-1, 1]^2` command를 unit direction과 L-infinity power로 변환한다."""
+    """Convert a `[-1, 1]^2` command into a unit direction and an L-infinity power."""
 
     vector = jnp.asarray(vector, dtype=jnp.float32)
     direction = vector / _nonzero_l2(vector)
@@ -32,7 +32,7 @@ def linf_radial_decode(vector: jax.Array) -> RadialControl:
 
 
 def linf_radial_encode(direction: jax.Array, power: jax.Array) -> jax.Array:
-    """direction과 power를 `linf_radial_decode`의 square 표현으로 변환한다."""
+    """Convert direction and power into the square representation of `linf_radial_decode`."""
 
     direction = jnp.asarray(direction, dtype=jnp.float32)
     power = jnp.asarray(power, dtype=jnp.float32)
@@ -44,7 +44,7 @@ def linf_radial_encode(direction: jax.Array, power: jax.Array) -> jax.Array:
 
 
 def signed_to_unit(value: jax.Array) -> jax.Array:
-    """정규화된 `[-1, 1]` scalar를 `[0, 1]`로 변환한다."""
+    """Map a normalized `[-1, 1]` scalar to `[0, 1]`."""
 
     value = jnp.asarray(value, dtype=jnp.float32)
     return (jnp.clip(value, -1.0, 1.0) + 1.0) * 0.5

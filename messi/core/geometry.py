@@ -1,4 +1,4 @@
-"""physics module이 공유하는 immutable geometry 설정."""
+"""Immutable geometry settings shared by the physics modules."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ _MAX_BALL_RADIUS_M = 0.70 / (2.0 * math.pi)
 
 @dataclass(frozen=True, slots=True)
 class BallGeometry:
-    """IFAB Law 2 circumference 범위 안의 spherical ball geometry."""
+    """Spherical ball geometry within the IFAB Law 2 circumference range."""
 
     radius_m: float = 0.11
 
@@ -21,7 +21,7 @@ class BallGeometry:
         value = require_float32_representable("radius_m", self.radius_m)
         if not _MIN_BALL_RADIUS_M <= value <= _MAX_BALL_RADIUS_M:
             raise ValueError(
-                f"radius_m은 [{_MIN_BALL_RADIUS_M}, {_MAX_BALL_RADIUS_M}] 범위여야 한다"
+                f"radius_m must be in [{_MIN_BALL_RADIUS_M}, {_MAX_BALL_RADIUS_M}]"
             )
 
 

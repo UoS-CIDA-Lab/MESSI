@@ -1,4 +1,4 @@
-"""한 physics substep의 play-stopping rule 후보를 시간순으로 선택한다."""
+"""Pick the play-stopping rule candidates of one physics substep in time order."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ STOPPAGE_BOUNDARY = 4
 
 
 class StoppageSelection(NamedTuple):
-    """선택된 최초 stoppage의 종류와 substep-local 시간."""
+    """Kind and substep-local time of the first selected stoppage."""
 
     kind: jax.Array
     time_fraction: jax.Array
@@ -31,11 +31,11 @@ def select_first_stoppage(
     boundary_occurred: jax.Array,
     boundary_time: jax.Array,
 ) -> StoppageSelection:
-    """가장 이른 stoppage를 고른다.
+    """Pick the earliest stoppage.
 
-    동일 timestamp는 IFAB seriousness와 FootballWorld contract에 맞춰
-    foul, restart retouch, offside, boundary 순으로 해결한다. 고정된 네 scalar만
-    비교하므로 event trajectory나 가변 shape를 만들지 않는다.
+    Equal timestamps resolve in the order foul, restart retouch, offside, boundary, following IFAB
+    seriousness. Only four fixed scalars are compared, so no event
+    trajectory or variable shape is built.
     """
 
     dtype = jnp.result_type(foul_time, retouch_time, offside_time, boundary_time)

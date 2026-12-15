@@ -1,4 +1,4 @@
-"""고정 shape Law 11 snapshot과 touch/challenge offence transition."""
+"""Fixed-shape Law 11 snapshot and touch/challenge offence transition."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from messi.core.restart import select_restart_taker
 
 @dataclass(frozen=True, slots=True)
 class OffsideGeometry:
-    """Law 11 playable-body front support의 static envelope."""
+    """Static envelope of the Law 11 playable-body front support."""
 
     shoulder_width_m: float = 0.50
     torso_depth_m: float = 0.20
@@ -38,7 +38,7 @@ class OffsideGeometry:
         ):
             value = require_float32_representable(name, getattr(self, name))
             if not lower <= value <= upper:
-                raise ValueError(f"{name}은 [{lower}, {upper}] 범위여야 한다")
+                raise ValueError(f"{name} must be in [{lower}, {upper}]")
 
 
 DEFAULT_OFFSIDE_GEOMETRY = OffsideGeometry()
@@ -75,10 +75,10 @@ def detect_passive_offside(
     *,
     time_fraction: jax.Array,
 ) -> OffsideResolution:
-    """Passive deflection의 touch offence와 cheap Law 11 latch 갱신만 계산한다.
+    """Compute only the passive-deflection touch offence and the cheap Law 11 latch update.
 
-    Restart candidate와 nearest taker는 restart-retouch와 공통 적용기가 한 번만
-    계산한다. Passive deflection은 새 snapshot을 만들지 않는다.
+    The restart candidate and nearest taker are computed once by the applier shared with
+    restart-retouch. A passive deflection does not create a new snapshot.
     """
 
     count = state.players.position.shape[0]
@@ -117,7 +117,7 @@ def detect_passive_offside(
 
 
 def clear_offside(state):
-    """모든 stoppage가 Law 11 snapshot과 직접 restart exemption을 지운다."""
+    """Every stoppage clears the Law 11 snapshot and the direct restart exemption."""
 
     return state._replace(
         offside_flagged=jnp.zeros_like(state.offside_flagged),
@@ -128,7 +128,7 @@ def clear_offside(state):
 def player_front_support(
     state, *, geometry: OffsideGeometry = DEFAULT_OFFSIDE_GEOMETRY
 ) -> jax.Array:
-    """두 공격 방향에서 팔을 제외한 playable-body front 좌표를 계산한다."""
+    """Compute the playable-body front coordinate, excluding arms, for both attacking directions."""
 
     shoulder_axis_x = -state.players.body_forward[:, 1]
     half_core = 0.5 * (geometry.shoulder_width_m - geometry.torso_depth_m)
@@ -154,7 +154,7 @@ def offside_position_snapshot(
     ball_radius_m: float = 0.11,
     geometry: OffsideGeometry = DEFAULT_OFFSIDE_GEOMETRY,
 ) -> jax.Array:
-    """한 deliberate team touch 순간 offside-position player를 flag한다."""
+    """Flag offside-position players at the moment of one deliberate team touch."""
 
     count = state.players.position.shape[0]
     indices = jnp.arange(count, dtype=jnp.int32)
@@ -192,7 +192,7 @@ def prospective_offside_mask(
     ball_radius_m: float = 0.11,
     geometry: OffsideGeometry = DEFAULT_OFFSIDE_GEOMETRY,
 ) -> jax.Array:
-    """현재 접촉을 가정했을 때 각 선수가 offside position인지 한 번 계산한다."""
+    """Compute once whether each player is in an offside position, assuming the current contact."""
 
     ball_position = state.ball.position if ball_position is None else ball_position
     support = player_front_support(state, geometry=geometry)
@@ -231,7 +231,7 @@ def resolve_offside(
     ball_radius_m: float = 0.11,
     geometry: OffsideGeometry = DEFAULT_OFFSIDE_GEOMETRY,
 ) -> OffsideResolution:
-    """한 realized contact에서 snapshot 갱신 또는 offside restart를 적용한다."""
+    """Apply a snapshot update or an offside restart for one realized contact."""
 
     count = state.players.position.shape[0]
     contact_actor = jnp.asarray(contact.actor, dtype=jnp.int32)
@@ -332,6 +332,9 @@ def resolve_offside(
             player=jnp.int32(NO_PLAYER),
             previous_team=ordinary.possession.team,
             control_ticks=jnp.int32(0),
+            pressure_owner=jnp.int32(NO_PLAYER),
+            pressure_actor=jnp.int32(NO_PLAYER),
+            pressure_seconds=jnp.float32(0.0),
         ),
         restart=ordinary.restart._replace(
             kind=jnp.int32(RK_OFFSIDE),

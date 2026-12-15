@@ -1,4 +1,4 @@
-"""reset 경계에서 roster 선택과 player ability를 실현한다."""
+"""Realize roster selection and player abilities at the reset boundary."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ MAX_BENCH_PLAYERS_PER_TEAM = 15
 
 @dataclass(frozen=True, slots=True)
 class PlayerProfile:
-    """호출자가 선택적으로 제공하는 player identity와 ability."""
+    """Player identity and abilities, optionally supplied by the caller."""
 
     player_id: int | None = None
     max_speed_mps: float | None = None
@@ -43,7 +43,7 @@ class PlayerProfile:
 
 @dataclass(frozen=True, slots=True)
 class TeamRoster:
-    """후보 roster와 선택적인 선발 index."""
+    """Candidate roster and optional starting indices."""
 
     players: tuple[PlayerProfile, ...] | None = None
     starting_indices: tuple[int, ...] | None = None
@@ -57,21 +57,24 @@ class TeamRoster:
 
 @dataclass(frozen=True, slots=True)
 class RosterSampling:
-    """누락된 ability를 생성하는 bounded Gaussian 설정."""
+    """Bounded Gaussian settings for generating missing abilities."""
 
-    mean_max_speed_mps: float = 7.96
-    std_max_speed_mps: float = 0.35
+    # max_speed is the ability of a fresh player, so it uses the maximum over several matches
+    # rather than a single-match peak (López-Sagarra et al. 2026). See README "Player speed".
+    mean_max_speed_mps: float = 8.9
+    std_max_speed_mps: float = 0.40
     min_max_speed_mps: float = 3.0
-    # 논문 근거: "Analyzing soccer match sprint distances: A comparison of GPS-based
-    # absolute and relative thresholds"는 elite match peak 32.9±1.4 km/h를 보고했고,
-    # "Peak match sprinting speed during soccer matches: analysing the pre- and
-    # post-peak speed dynamics"는 반복 근접 관측이 없는 spike를 제외했다. 10.5 m/s는
-    # 두 cohort보다 여유가 있는 현실 상한 envelope이며 논문의 직접 fit은 아니다.
+    # 10.5 m/s is a realistic upper envelope with margin above reported elite match peak
+    # sprint speeds; it is not a direct fit.
     max_max_speed_mps: float = 10.5
-    mean_height_m: float = 1.8
-    std_height_m: float = 0.05
+    # Outfield player height, from published squad statistics (Bloomfield et al. 2005).
+    mean_height_m: float = 1.82
+    std_height_m: float = 0.06
     min_height_m: float = 1.45
     max_height_m: float = 2.2
+    # An outfield player's reach_height is the highest point reachable with the head (no hands).
+    # For an average player 1.82 + 0.9 + ball radius = 2.83 m, the upper end of real aerial
+    # contact heights. See README "Player height and reach".
     mean_reach_margin_m: float = 0.9
     std_reach_margin_m: float = 0.08
     min_reach_margin_m: float = 0.0
@@ -84,10 +87,26 @@ class RosterSampling:
     std_endurance_factor: float = 0.08
     min_endurance_factor: float = 0.5
     max_endurance_factor: float = 1.5
+    # Goalkeepers use their own distribution. Top speed: keepers rarely sprint flat out in
+    # matches, so match peaks are not used; sprint tests put them a few percent below outfield
+    # players (Haugen et al. 2013), so the mean is about 4.5 % below the outfield 8.9.
+    # Hand reach: standing reach with arms raised plus a countermovement jump, height + 1.05.
+    goalkeeper_mean_max_speed_mps: float = 8.5
+    goalkeeper_std_max_speed_mps: float = 0.40
+    goalkeeper_mean_height_m: float = 1.89
+    goalkeeper_std_height_m: float = 0.05
+    goalkeeper_mean_reach_margin_m: float = 1.05
+    goalkeeper_std_reach_margin_m: float = 0.08
     clip_standard_deviations: float = 2.5
 
     def __post_init__(self) -> None:
         fields = (
+            "goalkeeper_mean_max_speed_mps",
+            "goalkeeper_std_max_speed_mps",
+            "goalkeeper_mean_height_m",
+            "goalkeeper_std_height_m",
+            "goalkeeper_mean_reach_margin_m",
+            "goalkeeper_std_reach_margin_m",
             "mean_max_speed_mps",
             "std_max_speed_mps",
             "min_max_speed_mps",
@@ -114,6 +133,9 @@ class RosterSampling:
             require_float32_representable(name, getattr(self, name))
         for name in (
             "std_max_speed_mps",
+            "goalkeeper_std_max_speed_mps",
+            "goalkeeper_std_height_m",
+            "goalkeeper_std_reach_margin_m",
             "std_height_m",
             "std_reach_margin_m",
             "std_ball_control",
@@ -121,12 +143,15 @@ class RosterSampling:
             "clip_standard_deviations",
         ):
             if getattr(self, name) < 0.0:
-                raise ValueError(f"{name}은 0 이상이어야 한다")
+                raise ValueError(f"{name} must be non-negative")
         clip = np.float32(self.clip_standard_deviations)
         for mean_name, std_name in (
             ("mean_max_speed_mps", "std_max_speed_mps"),
             ("mean_height_m", "std_height_m"),
             ("mean_reach_margin_m", "std_reach_margin_m"),
+            ("goalkeeper_mean_max_speed_mps", "goalkeeper_std_max_speed_mps"),
+            ("goalkeeper_mean_height_m", "goalkeeper_std_height_m"),
+            ("goalkeeper_mean_reach_margin_m", "goalkeeper_std_reach_margin_m"),
             ("mean_ball_control", "std_ball_control"),
             ("mean_endurance_factor", "std_endurance_factor"),
         ):
@@ -138,12 +163,12 @@ class RosterSampling:
                 upper = mean + spread
             if not np.isfinite(spread):
                 raise ValueError(
-                    f"{std_name} * clip_standard_deviations는 float32에서 유한해야 한다"
+                    f"{std_name} * clip_standard_deviations must be finite in float32"
                 )
             if not np.isfinite(lower) or not np.isfinite(upper):
                 raise ValueError(
-                    f"{mean_name}의 bounded Gaussian endpoint는 float32에서 "
-                    "유한해야 한다"
+                    f"{mean_name} bounded Gaussian endpoints must be finite "
+                    "in float32"
                 )
         for low_name, high_name in (
             ("min_max_speed_mps", "max_max_speed_mps"),
@@ -153,24 +178,24 @@ class RosterSampling:
             ("min_endurance_factor", "max_endurance_factor"),
         ):
             if getattr(self, low_name) > getattr(self, high_name):
-                raise ValueError(f"{low_name}은 {high_name}보다 클 수 없다")
+                raise ValueError(f"{low_name} > {high_name} is not allowed")
         if self.min_max_speed_mps < 0.0:
-            raise ValueError("min_max_speed_mps는 0 이상이어야 한다")
+            raise ValueError("min_max_speed_mps must be non-negative")
         if self.max_max_speed_mps > MAX_SUPPORTED_PLAYER_SPEED_MPS:
             raise ValueError(
-                "max_max_speed_mps는 collision solver 지원 상한 "
-                f"{MAX_SUPPORTED_PLAYER_SPEED_MPS} 이하여야 한다"
+                "max_max_speed_mps must be at most the collision-solver limit "
+                f"{MAX_SUPPORTED_PLAYER_SPEED_MPS} m/s"
             )
         minimum_normal = float(np.finfo(np.float32).tiny)
         if self.min_height_m < minimum_normal:
             raise ValueError(
-                "min_height_m는 float32 최소 positive normal 이상이어야 한다"
+                "min_height_m must be at least the smallest positive normal float32"
             )
         if self.min_reach_margin_m < 0.0:
-            raise ValueError("min_reach_margin_m는 0 이상이어야 한다")
+            raise ValueError("min_reach_margin_m must be non-negative")
         if self.min_endurance_factor < minimum_normal:
             raise ValueError(
-                "min_endurance_factor는 float32 최소 positive normal 이상이어야 한다"
+                "min_endurance_factor must be at least the smallest positive normal float32"
             )
         require_float32_representable(
             "min_endurance_factor reciprocal",
@@ -192,20 +217,20 @@ class RosterSampling:
                 represented = np.float32(height) + np.float32(margin)
             exact = float(height) + float(margin)
             if not np.isfinite(represented):
-                raise ValueError(f"{name}는 float32에서 유한해야 한다")
+                raise ValueError(f"{name} must be finite in float32")
             if exact != 0.0 and represented == 0.0:
-                raise ValueError(f"{name}는 float32에서 0으로 underflow하면 안 된다")
+                raise ValueError(f"{name} must not underflow to 0 in float32")
 
 
 class RealizedRoster(NamedTuple):
-    """rollout 입력과 reset 진단용 후보 index."""
+    """Rollout inputs and candidate indices for reset diagnostics."""
 
     roster: RosterState
     candidate_index: jax.Array
 
 
 class BenchRoster(NamedTuple):
-    """Management 경계에서만 사용하는 고정 폭 등록 bench."""
+    """Fixed-width registered bench, used only at the management boundary."""
 
     valid: jax.Array
     available: jax.Array
@@ -220,36 +245,36 @@ class BenchRoster(NamedTuple):
 
 def _positive_integer(name: str, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, Integral):
-        raise TypeError(f"{name}은 bool이 아닌 정수여야 한다")
+        raise TypeError(f"{name} must be an int, not a bool")
     result = int(value)
     if result <= 0:
-        raise ValueError(f"{name}은 1 이상이어야 한다")
+        raise ValueError(f"{name} must be at least 1")
     return result
 
 
 def validate_player_capacity(player_count: object) -> int:
-    """대칭 team slot capacity를 검증하고 team당 slot 수를 반환한다."""
+    """Validate a symmetric team slot capacity and return the slots per team."""
 
     slots = _positive_integer("player_count", player_count)
     if slots % TEAM_COUNT:
-        raise ValueError("player_count는 두 team에 같은 slot을 주는 짝수여야 한다")
+        raise ValueError("player_count must be even so both teams get the same slots")
     players_per_team = slots // TEAM_COUNT
     if players_per_team > MAX_PLAYERS_PER_TEAM:
-        raise ValueError(f"players_per_team은 {MAX_PLAYERS_PER_TEAM} 이하여야 한다")
+        raise ValueError(f"players_per_team must be at most {MAX_PLAYERS_PER_TEAM} players")
     return players_per_team
 
 
 def _validate_player_id(value: object, *, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, Integral):
-        raise TypeError(f"{name}은 bool이 아닌 정수여야 한다")
+        raise TypeError(f"{name} must be an int, not a bool")
     result = int(value)
     if result < 0 or result > np.iinfo(np.int32).max:
-        raise ValueError(f"{name}은 non-negative int32 범위여야 한다")
+        raise ValueError(f"{name} must be a non-negative int32")
     return result
 
 
 def _reserved_player_ids(values: Sequence[object]) -> set[int]:
-    """생성 ID가 피해야 할 host-side identity 집합을 검증한다."""
+    """Validate the host-side identity set that generated IDs must avoid."""
 
     return {
         _validate_player_id(value, name=f"reserved_player_ids[{index}]")
@@ -268,7 +293,7 @@ def _bounded_value(
         return None
     result = require_float32_representable(name, value)
     if not lower <= result <= upper:
-        raise ValueError(f"{name}은 [{lower}, {upper}] 범위여야 한다")
+        raise ValueError(f"{name} must be in [{lower}, {upper}]")
     return result
 
 
@@ -278,7 +303,7 @@ def _validate_profile_abilities(
     name: str,
     sampling: RosterSampling,
 ) -> PlayerProfile:
-    """명시된 ability와 goalkeeper flag를 공통 roster 제한으로 검증한다."""
+    """Validate explicit abilities and goalkeeper flags against the common roster limits."""
 
     speed = _bounded_value(
         profile.max_speed_mps,
@@ -313,11 +338,11 @@ def _validate_profile_abilities(
     if height is not None and reach is not None:
         margin = reach - height
         if not sampling.min_reach_margin_m <= margin <= sampling.max_reach_margin_m:
-            raise ValueError(f"{name}의 reach-height margin은 환경 제한 범위여야 한다")
+            raise ValueError(f"{name} reach-height margin must be within the environment limits")
     if profile.is_goalkeeper is not None and not isinstance(
         profile.is_goalkeeper, bool
     ):
-        raise TypeError(f"{name}.is_goalkeeper는 bool이어야 한다")
+        raise TypeError(f"{name}.is_goalkeeper must be a bool")
     return PlayerProfile(
         player_id=profile.player_id,
         max_speed_mps=speed,
@@ -344,15 +369,18 @@ def _normalize_candidates(
     missing_id_locations: list[tuple[int, int]] = []
     for team_index, team in enumerate(teams):
         if team.players is None:
-            current = [PlayerProfile() for _ in range(generated_candidates_per_team)]
+            current = [
+                PlayerProfile(is_goalkeeper=index == 0)
+                for index in range(generated_candidates_per_team)
+            ]
         else:
             current = list(team.players)
             if not current:
-                raise ValueError(f"team_{team_index}.players는 비어 있을 수 없다")
+                raise ValueError(f"team_{team_index}.players must not be empty")
         for player_index, profile in enumerate(current):
             if not isinstance(profile, PlayerProfile):
                 raise TypeError(
-                    f"team_{team_index}.players[{player_index}]는 PlayerProfile이어야 한다"
+                    f"team_{team_index}.players[{player_index}] must be a PlayerProfile"
                 )
             if profile.player_id is None:
                 missing_id_locations.append((team_index, player_index))
@@ -363,7 +391,7 @@ def _normalize_candidates(
                 )
                 if identity in used_ids:
                     raise ValueError(
-                        "player_id는 두 team의 후보 roster 전체에서 고유해야 한다"
+                        "player_id must be unique across both teams' candidate rosters"
                     )
                 used_ids.add(identity)
         candidates.append(current)
@@ -397,7 +425,7 @@ def _normalize_candidates(
 
 def _require_key(key: jax.Array | None, *, reason: str) -> jax.Array:
     if key is None:
-        raise ValueError(f"{reason}에는 명시적인 key가 필요하다")
+        raise ValueError(f"{reason} requires an explicit key")
     return key
 
 
@@ -417,33 +445,33 @@ def _select_team(
     candidate_count = len(candidates)
     if candidate_count < players_per_team:
         raise ValueError(
-            f"team_{team_index} 후보 수는 players_per_team 이상이어야 한다"
+            f"team_{team_index} candidate count must be at least players_per_team"
         )
     if starting_indices is not None:
         if len(starting_indices) != players_per_team:
             raise ValueError(
-                f"team_{team_index}.starting_indices 길이는 players_per_team과 같아야 한다"
+                f"team_{team_index}.starting_indices length must equal players_per_team"
             )
         normalized = []
         for index, value in enumerate(starting_indices):
             if isinstance(value, bool) or not isinstance(value, Integral):
                 raise TypeError(
-                    f"team_{team_index}.starting_indices[{index}]는 정수여야 한다"
+                    f"team_{team_index}.starting_indices[{index}] must be an integer"
                 )
             selected = int(value)
             if not 0 <= selected < candidate_count:
                 raise ValueError(
-                    f"team_{team_index}.starting_indices가 범위를 벗어났다"
+                    f"team_{team_index}.starting_indices out of range"
                 )
             normalized.append(selected)
         if len(set(normalized)) != players_per_team:
-            raise ValueError(f"team_{team_index}.starting_indices는 고유해야 한다")
+            raise ValueError(f"team_{team_index}.starting_indices must be unique")
         return np.asarray(normalized, dtype=np.int32)
     if candidate_count == players_per_team:
         return np.arange(candidate_count, dtype=np.int32)
 
     selection_key = event_random_key(
-        _require_key(key, reason="무작위 starting roster 선택"),
+        _require_key(key, reason="random starting-roster selection"),
         RandomEvent.ACTIVE_ROSTER_SAMPLING,
         team_index,
         0,
@@ -458,13 +486,13 @@ def _select_team(
     if goalkeeper.size:
         if outfield.size < players_per_team - 1:
             raise ValueError(
-                f"team_{team_index}에 선발 가능한 outfield 후보가 부족하다"
+                f"team_{team_index} has too few selectable outfield candidates"
             )
         chosen_goalkeeper = _random_permutation(selection_key, goalkeeper)[:1]
         chosen_outfield = _random_permutation(
             jax.random.fold_in(selection_key, np.uint32(1)), outfield
         )[: players_per_team - 1]
-        return np.concatenate((chosen_goalkeeper, chosen_outfield)).astype(np.int32)
+        return np.concatenate((chosen_goalkeeper, np.sort(chosen_outfield))).astype(np.int32)
     return _random_permutation(
         selection_key, np.arange(candidate_count, dtype=np.int32)
     )[:players_per_team].astype(np.int32)
@@ -479,7 +507,7 @@ def _realize_goalkeepers(
     explicit = [i for i, p in enumerate(selected) if p.is_goalkeeper is True]
     if len(explicit) > 1:
         raise ValueError(
-            f"team_{team_index} 선발에는 goalkeeper가 최대 한 명이어야 한다"
+            f"team_{team_index} starting lineup may contain at most one goalkeeper"
         )
     result = np.zeros(len(selected), dtype=np.bool_)
     if explicit:
@@ -490,7 +518,7 @@ def _realize_goalkeepers(
     )
     if missing.size:
         goalkeeper_key = event_random_key(
-            _require_key(key, reason="누락된 goalkeeper 지정"),
+            _require_key(key, reason="assigning a missing goalkeeper"),
             RandomEvent.ACTIVE_ROSTER_SAMPLING,
             team_index,
             1,
@@ -507,6 +535,7 @@ def _realize_abilities(
     *,
     key: jax.Array | None,
     sampling: RosterSampling,
+    goalkeeper: np.ndarray,
     random_event: RandomEvent = RandomEvent.ACTIVE_ROSTER_SAMPLING,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     supplied = np.asarray(
@@ -528,7 +557,7 @@ def _realize_abilities(
         return values[:, 0], values[:, 1], values[:, 2], values[:, 3], values[:, 4]
 
     ability_key = event_random_key(
-        _require_key(key, reason="누락된 player ability sampling"),
+        _require_key(key, reason="sampling missing player abilities"),
         random_event,
         2,
     )
@@ -540,6 +569,25 @@ def _realize_abilities(
     )
     supplied_array = jnp.asarray(supplied, dtype=jnp.float32)
     missing_array = jnp.asarray(missing)
+    keeper = jnp.asarray(np.asarray(goalkeeper, dtype=np.bool_).reshape(len(selected)))
+
+    def by_role(outfield: float, goalkeeper_value: float) -> jax.Array:
+        return jnp.where(keeper, jnp.float32(goalkeeper_value), jnp.float32(outfield))
+
+    mean_height = by_role(sampling.mean_height_m, sampling.goalkeeper_mean_height_m)
+    std_height = by_role(sampling.std_height_m, sampling.goalkeeper_std_height_m)
+    mean_margin = by_role(
+        sampling.mean_reach_margin_m, sampling.goalkeeper_mean_reach_margin_m
+    )
+    std_margin = by_role(
+        sampling.std_reach_margin_m, sampling.goalkeeper_std_reach_margin_m
+    )
+    mean_speed = by_role(
+        sampling.mean_max_speed_mps, sampling.goalkeeper_mean_max_speed_mps
+    )
+    std_speed = by_role(
+        sampling.std_max_speed_mps, sampling.goalkeeper_std_max_speed_mps
+    )
     reach_supplied = ~missing_array[:, 2]
     reach_value = supplied_array[:, 2]
     height_lower = jnp.where(
@@ -572,20 +620,20 @@ def _realize_abilities(
         height_lower,
     )
     sampled_height = jnp.clip(
-        sampling.mean_height_m + sampling.std_height_m * z[:, 1],
+        mean_height + std_height * z[:, 1],
         height_lower,
         height_upper,
     )
     height = jnp.where(missing_array[:, 1], sampled_height, supplied_array[:, 1])
     sampled_margin = jnp.clip(
-        sampling.mean_reach_margin_m + sampling.std_reach_margin_m * z[:, 2],
+        mean_margin + std_margin * z[:, 2],
         sampling.min_reach_margin_m,
         sampling.max_reach_margin_m,
     )
     speed = jnp.where(
         missing_array[:, 0],
         jnp.clip(
-            sampling.mean_max_speed_mps + sampling.std_max_speed_mps * z[:, 0],
+            mean_speed + std_speed * z[:, 0],
             sampling.min_max_speed_mps,
             sampling.max_max_speed_mps,
         ),
@@ -624,20 +672,20 @@ def _realize_bench(
     sampling: RosterSampling | None = None,
     reserved_player_ids: Sequence[object] = (),
 ) -> BenchRoster:
-    """두 team의 등록 bench를 reset 경계에서 고정 폭으로 실현한다."""
+    """Realize both teams' registered benches at fixed width at the reset boundary."""
 
     generated_players_per_team = _positive_integer(
         "generated_players_per_team", generated_players_per_team
     )
     if generated_players_per_team > MAX_BENCH_PLAYERS_PER_TEAM:
         raise ValueError(
-            f"generated_players_per_team은 {MAX_BENCH_PLAYERS_PER_TEAM} 이하여야 한다"
+            f"generated_players_per_team must be at most {MAX_BENCH_PLAYERS_PER_TEAM} players"
         )
     if key is not None:
         validate_prng_key(key)
     sampling = RosterSampling() if sampling is None else sampling
     if not isinstance(sampling, RosterSampling):
-        raise TypeError("sampling은 RosterSampling이어야 한다")
+        raise TypeError("sampling must be a RosterSampling")
     supplied = (team_0, team_1)
     materialized: list[tuple[PlayerProfile, ...]] = []
     for team_index, profiles in enumerate(supplied):
@@ -651,17 +699,17 @@ def _realize_bench(
         )
         if len(current) > MAX_BENCH_PLAYERS_PER_TEAM:
             raise ValueError(
-                f"team_{team_index} bench는 {MAX_BENCH_PLAYERS_PER_TEAM}명 이하여야 한다"
+                f"team_{team_index} bench must have at most {MAX_BENCH_PLAYERS_PER_TEAM} players"
             )
         for player_index, profile in enumerate(current):
             if not isinstance(profile, PlayerProfile):
                 raise TypeError(
-                    f"team_{team_index}[{player_index}]는 PlayerProfile이어야 한다"
+                    f"team_{team_index}[{player_index}] must be a PlayerProfile"
                 )
         materialized.append(current)
 
-    # Missing ID를 배정하기 전에 두 team의 explicit ID를 모두 예약한다. 그래야
-    # generated/explicit team 순서를 뒤집어도 같은 identity 집합이 유효하다.
+    # Reserve both teams' explicit IDs before assigning missing ones, so the same identity
+    # set stays valid when the order of generated and explicit teams is swapped.
     used_ids = _reserved_player_ids(reserved_player_ids)
     for team_index, current in enumerate(materialized):
         for player_index, profile in enumerate(current):
@@ -673,8 +721,8 @@ def _realize_bench(
             )
             if identity in used_ids:
                 raise ValueError(
-                    "bench player_id는 reserved ID와 두 team 전체에서 고유해야 하며 "
-                    "중복될 수 없다"
+                    "bench player_id must be unique across both teams and must not "
+                    "duplicate a reserved ID"
                 )
             used_ids.add(identity)
 
@@ -688,7 +736,7 @@ def _realize_bench(
                 while next_generated_id in used_ids:
                     next_generated_id -= 1
                 if next_generated_id < 0:
-                    raise ValueError("생성 가능한 non-negative int32 player_id가 없다")
+                    raise ValueError("no non-negative int32 player_id left to generate")
                 identity = next_generated_id
                 next_generated_id -= 1
                 used_ids.add(identity)
@@ -732,6 +780,7 @@ def _realize_bench(
         flat,
         key=key,
         sampling=sampling,
+        goalkeeper=np.asarray([p.is_goalkeeper is True for p in flat], dtype=np.bool_),
         random_event=RandomEvent.BENCH_ROSTER_SAMPLING,
     )
     valid = np.zeros((2, width), dtype=np.bool_)
@@ -782,7 +831,7 @@ def realize_bench(
     generated_players_per_team: int = DEFAULT_BENCH_PLAYERS_PER_TEAM,
     sampling: RosterSampling | None = None,
 ) -> BenchRoster:
-    """두 team의 등록 bench를 reset 경계에서 고정 폭으로 실현한다."""
+    """Realize both teams' registered benches at fixed width at the reset boundary."""
 
     return _realize_bench(
         team_0,
@@ -804,20 +853,20 @@ def _realize_roster(
     formation_ids: tuple[int, int] | None = None,
     reserved_player_ids: Sequence[object] = (),
 ) -> RealizedRoster:
-    """두 team의 선발과 누락된 ability를 한 reset 단위로 실현한다.
+    """Realize both teams' lineups and missing abilities as one reset unit.
 
-    완전히 제공된 입력에는 key가 없어도 된다. 무작위 선택이나 누락값 생성이 필요한
-    경우에는 hidden global RNG 대신 호출자가 명시적인 Threefry key를 전달해야 한다.
+    Fully specified inputs need no key. When random selection or generation of missing
+    values is needed, the caller must pass an explicit Threefry key (no hidden global RNG).
     """
     players_per_team = _positive_integer("players_per_team", players_per_team)
     if players_per_team > MAX_PLAYERS_PER_TEAM:
-        raise ValueError(f"players_per_team은 {MAX_PLAYERS_PER_TEAM} 이하여야 한다")
+        raise ValueError(f"players_per_team must be at most {MAX_PLAYERS_PER_TEAM} players")
     generated_candidates_per_team = _positive_integer(
         "generated_candidates_per_team", generated_candidates_per_team
     )
     if generated_candidates_per_team < players_per_team:
         raise ValueError(
-            "generated_candidates_per_team은 players_per_team 이상이어야 한다"
+            "generated_candidates_per_team must be at least players_per_team"
         )
     if key is not None:
         validate_prng_key(key)
@@ -832,19 +881,19 @@ def _realize_roster(
         )
     ):
         raise ValueError(
-            f"formation_ids는 0..{FORMATION_COUNT - 1}의 정수 두 개여야 한다"
+            f"formation_ids must be two integers in 0..{FORMATION_COUNT - 1} (inclusive)"
         )
     if formation_ids is not None and players_per_team != STANDARD_PLAYERS_PER_TEAM:
-        raise ValueError("formation_ids는 players_per_team=11일 때만 지원한다")
+        raise ValueError("formation_ids are supported only with players_per_team=11")
     sampling = RosterSampling() if sampling is None else sampling
     if not isinstance(sampling, RosterSampling):
-        raise TypeError("sampling은 RosterSampling이어야 한다")
+        raise TypeError("sampling must be a RosterSampling")
     teams = (
         TeamRoster() if team_0 is None else team_0,
         TeamRoster() if team_1 is None else team_1,
     )
     if not all(isinstance(team, TeamRoster) for team in teams):
-        raise TypeError("team_0과 team_1은 TeamRoster여야 한다")
+        raise TypeError("team_0 and team_1 must be TeamRoster instances")
     reserved_ids = _reserved_player_ids(reserved_player_ids)
     candidates = _normalize_candidates(
         teams,
@@ -875,11 +924,14 @@ def _realize_roster(
         int(profile.player_id) for profile in selected_profiles
     ):
         raise ValueError(
-            "on-pitch player_id는 registered bench의 명시 ID와 중복될 수 없다"
+            "on-pitch player_id must not duplicate an explicit registered-bench ID"
         )
 
     speed, height, reach, control, endurance = _realize_abilities(
-        selected_profiles, key=key, sampling=sampling
+        selected_profiles,
+        key=key,
+        sampling=sampling,
+        goalkeeper=np.concatenate(goalkeeper_flags),
     )
     formation_id, role, formation_anchor = realize_initial_formation(
         players_per_team,
@@ -920,10 +972,10 @@ def realize_roster(
     sampling: RosterSampling | None = None,
     formation_ids: tuple[int, int] | None = None,
 ) -> RealizedRoster:
-    """두 team의 선발과 누락된 ability를 한 reset 단위로 실현한다.
+    """Realize both teams' lineups and missing abilities as one reset unit.
 
-    완전히 제공된 입력에는 key가 없어도 된다. 무작위 선택이나 누락값 생성이 필요한
-    경우에는 hidden global RNG 대신 호출자가 명시적인 Threefry key를 전달해야 한다.
+    Fully specified inputs need no key. When random selection or generation of missing
+    values is needed, the caller must pass an explicit Threefry key (no hidden global RNG).
     """
 
     return _realize_roster(
@@ -946,10 +998,10 @@ def _unselected_candidate_profiles(
     sampling: RosterSampling | None = None,
     reserved_player_ids: Sequence[object] = (),
 ) -> tuple[tuple[PlayerProfile, ...], tuple[PlayerProfile, ...]]:
-    """명시 후보 roster에서 선발되지 않은 profile을 host reset 경계에 반환한다."""
+    """Return the profiles not selected from explicit candidate rosters at the host reset boundary."""
 
     if not isinstance(team_0, TeamRoster) or not isinstance(team_1, TeamRoster):
-        raise TypeError("team_0과 team_1은 TeamRoster여야 한다")
+        raise TypeError("team_0 and team_1 must be TeamRoster instances")
     players_per_team = _positive_integer("players_per_team", players_per_team)
     sampling = RosterSampling() if sampling is None else sampling
     candidates = _normalize_candidates(
@@ -960,7 +1012,7 @@ def _unselected_candidate_profiles(
     )
     selected = np.asarray(candidate_index, dtype=np.int32)
     if selected.shape != (2 * players_per_team,):
-        raise ValueError("candidate_index shape가 players_per_team과 맞지 않는다")
+        raise ValueError("candidate_index shape does not match players_per_team")
     remaining = []
     for team_index in range(2):
         start = team_index * players_per_team
@@ -985,7 +1037,7 @@ def unselected_candidate_profiles(
     players_per_team: int,
     sampling: RosterSampling | None = None,
 ) -> tuple[tuple[PlayerProfile, ...], tuple[PlayerProfile, ...]]:
-    """명시 후보 roster에서 선발되지 않은 profile을 host reset 경계에 반환한다."""
+    """Return the profiles not selected from explicit candidate rosters at the host reset boundary."""
 
     return _unselected_candidate_profiles(
         team_0,

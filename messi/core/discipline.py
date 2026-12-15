@@ -1,4 +1,4 @@
-"""기존 direct-contact card의 Law 12 severity·tactical label 분류."""
+"""Law 12 severity and tactical-label classification of existing direct-contact cards."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
+from messi.core import vec
 from messi.core.constants import (
     DISCIPLINE_RED,
     DISCIPLINE_YELLOW,
@@ -46,11 +47,10 @@ def classify_existing_contact_discipline(
     field_half_extent: jax.Array = (52.5, 34.0),
     law: FoulLaw = FoulLaw(),
 ) -> DisciplineClassification:
-    """이미 정해진 card 강도를 올리지 않는 strict post-classifier.
+    """Strict post-classifier that never raises an already decided card severity.
 
-    FootballWorld의 contact discipline classifier를 MESSI의 분리된 roster/state
-    contract에 맞춘 것이다. No-card contact를 card로 올리지 않으며 yellow/red label도
-    기존 administrative discipline과 양립할 때만 부여한다.
+    Works on MESSI's separate roster/state contract. It never upgrades a no-card contact to a card, and assigns yellow/red labels only
+    when they are consistent with the existing administrative discipline.
     """
 
     dtype = state.players.position.dtype
@@ -70,9 +70,9 @@ def classify_existing_contact_discipline(
     safe_victim_team = jnp.clip(victim_team, TEAM_0, TEAM_1)
 
     approach = jnp.asarray(approach_direction, dtype=dtype)
-    approach = approach / jnp.maximum(jnp.linalg.norm(approach), 1.0e-9)
+    approach = approach / jnp.maximum(vec.norm(approach), 1.0e-9)
     victim_body = state.players.body_forward[safe_victim]
-    end_on = jnp.abs(jnp.clip(jnp.dot(approach, victim_body), -1.0, 1.0))
+    end_on = jnp.abs(jnp.clip(vec.dot(approach, victim_body), -1.0, 1.0))
     shoulder = jnp.clip(velocity_alignment, 0.0, 1.0) * (1.0 - end_on)
     unsafe_approach = end_on > shoulder
     closing_speed = jnp.maximum(jnp.asarray(closing_speed, dtype=dtype), 0.0)
@@ -88,12 +88,12 @@ def classify_existing_contact_discipline(
     victim_direction = state.attack_direction[safe_victim_team]
     victim_goal = jnp.asarray((victim_direction * half_extent[0], 0.0), dtype=dtype)
     goal_vector = victim_goal - contact_xy
-    goal_unit = goal_vector / jnp.maximum(jnp.linalg.norm(goal_vector), 1.0e-9)
+    goal_unit = goal_vector / jnp.maximum(vec.norm(goal_vector), 1.0e-9)
     goalward_attack = (
         (state.possession.player == victim)
         & (state.possession.team == victim_team)
-        & (jnp.dot(victim_body, goal_unit) > 0.0)
-        & (jnp.dot(state.players.velocity[safe_victim], goal_unit) >= 0.0)
+        & (vec.dot(victim_body, goal_unit) > 0.0)
+        & (vec.dot(state.players.velocity[safe_victim], goal_unit) >= 0.0)
     )
     progress = contact_xy[0] * victim_direction
     distance_to_goal = half_extent[0] - progress

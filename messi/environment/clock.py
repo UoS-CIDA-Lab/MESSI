@@ -1,4 +1,4 @@
-"""authoritative state에서 파생하는 causal match clock."""
+"""Causal match clock derived from the authoritative state."""
 
 from typing import NamedTuple
 
@@ -25,7 +25,7 @@ def regulation_elapsed_ticks(state) -> jax.Array:
 
 
 def match_clock(state, *, halftime_tick: int, fulltime_tick: int) -> MatchClock:
-    """미래 dead-ball 시간을 사용하지 않는 causal clock을 반환한다."""
+    """Return a causal clock that does not use future dead-ball time."""
     wall = state.control_tick.astype(jnp.int32)
     live = regulation_elapsed_ticks(state)
     second_half = state.first_half_wall_end_tick >= 0

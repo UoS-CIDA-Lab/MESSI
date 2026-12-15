@@ -1,4 +1,4 @@
-"""Physics rollout chunk 경계에서만 적용하는 fixed-slot substitution."""
+"""Fixed-slot substitution applied only at physics rollout chunk boundaries."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ class ManagementLimits:
             try:
                 value = require_bounded_integer(name, getattr(self, name), minimum=0)
             except TypeError as error:
-                raise ValueError(f"{name}은 0 이상의 정수여야 한다") from error
+                raise ValueError(f"{name} must be a non-negative integer") from error
             object.__setattr__(
                 self,
                 name,
@@ -89,7 +89,7 @@ class BenchSubstitutionResult(NamedTuple):
 
 
 class BenchSubstitutionBatchRequest(NamedTuple):
-    """한 team의 한 교체 window에 제출하는 fixed-width 요청."""
+    """Fixed-width request submitted by one team for one substitution window."""
 
     enabled: jax.Array
     team: jax.Array
@@ -192,7 +192,7 @@ def _management_open(state) -> jax.Array:
 
 
 def _halftime_substitution_interval(state) -> jax.Array:
-    """Second-half kickoff 전 IFAB substitution-opportunity 예외인지 판정한다."""
+    """Whether this is the IFAB substitution-opportunity exception before the second-half kickoff."""
 
     return (
         (state.first_half_wall_end_tick >= 0)
@@ -202,7 +202,7 @@ def _halftime_substitution_interval(state) -> jax.Array:
 
 
 def _align_goalkeeper_role(roster, active: jax.Array, team: jax.Array):
-    """한 team의 유일한 active goalkeeper에게 GK role과 anchor를 옮긴다."""
+    """Move the GK role and anchor to the team's only active goalkeeper."""
 
     count = roster.team_id.shape[0]
     index = jnp.arange(count, dtype=jnp.int32)
@@ -250,7 +250,7 @@ def _swap_match_setup_slots(
     target: jax.Array,
     enabled: jax.Array,
 ) -> MatchSetup:
-    """GK role/anchor permutation을 immutable halftime slot snapshot에도 반영한다."""
+    """Apply the GK role/anchor permutation to the immutable halftime slot snapshot too."""
 
     positions = setup.second_half_positions
     distance_squared = setup.second_half_distance_squared
@@ -271,7 +271,7 @@ def apply_set_piece_taker(
     roster,
     request: SetPieceTakerRequest,
 ) -> SetPieceTakerResult:
-    """열린 restart의 taker를 active teammate로 원자적으로 바꾼다."""
+    """Atomically switch the taker of an open restart to an active teammate."""
 
     count = state.players.position.shape[0]
     player = jnp.asarray(request.player_index, dtype=jnp.int32)
@@ -314,7 +314,7 @@ def _apply_substitution(
     limits: ManagementLimits = DEFAULT_MANAGEMENT_LIMITS,
     sampling: RosterSampling = DEFAULT_ROSTER_SAMPLING,
 ) -> SubstitutionResult:
-    """Dead-ball chunk 경계에서 roster slot identity와 ability를 원자적으로 교체한다."""
+    """Atomically replace a roster slot's identity and ability at a dead-ball chunk boundary."""
 
     count = state.players.position.shape[0]
     outgoing = jnp.asarray(request.outgoing_index, dtype=jnp.int32)
@@ -388,6 +388,7 @@ def _apply_substitution(
         sent_off=state.players.sent_off.at[safe_outgoing].set(False),
         stamina_long=state.players.stamina_long.at[safe_outgoing].set(1.0),
         stamina_short=state.players.stamina_short.at[safe_outgoing].set(1.0),
+        stamina_short_slow=state.players.stamina_short_slow.at[safe_outgoing].set(1.0),
         challenge_recovery_substeps=state.players.challenge_recovery_substeps.at[
             safe_outgoing
         ].set(0),
@@ -397,7 +398,13 @@ def _apply_substitution(
         aerial_recovery_substeps=state.players.aerial_recovery_substeps.at[
             safe_outgoing
         ].set(0),
+        dive_recovery_substeps=state.players.dive_recovery_substeps.at[
+            safe_outgoing
+        ].set(0),
         possession_loss_lock_substeps=state.players.possession_loss_lock_substeps.at[
+            safe_outgoing
+        ].set(0),
+        possession_loss_recovery_substeps=state.players.possession_loss_recovery_substeps.at[
             safe_outgoing
         ].set(0),
         yellow_cards=state.players.yellow_cards.at[safe_outgoing].set(
@@ -427,9 +434,24 @@ def _apply_substitution(
         empty_contact_result(),
         state.possession.last_contact,
     )
+    pressure_substituted = (
+        (state.possession.pressure_owner == safe_outgoing)
+        | (state.possession.pressure_actor == safe_outgoing)
+    )
     state_candidate = state._replace(
         players=player_candidate,
-        possession=state.possession._replace(last_contact=next_contact),
+        possession=state.possession._replace(
+            last_contact=next_contact,
+            pressure_owner=jnp.where(
+                pressure_substituted, NO_PLAYER, state.possession.pressure_owner
+            ).astype(jnp.int32),
+            pressure_actor=jnp.where(
+                pressure_substituted, NO_PLAYER, state.possession.pressure_actor
+            ).astype(jnp.int32),
+            pressure_seconds=jnp.where(
+                pressure_substituted, 0.0, state.possession.pressure_seconds
+            ).astype(jnp.float32),
+        ),
         restart_layout_ready=jnp.bool_(False),
         restart_taker_approach=jnp.bool_(False),
     )
@@ -463,7 +485,7 @@ def apply_substitution(
     limits: ManagementLimits = DEFAULT_MANAGEMENT_LIMITS,
     sampling: RosterSampling = DEFAULT_ROSTER_SAMPLING,
 ) -> SubstitutionResult:
-    """Dead-ball chunk 경계에서 roster slot identity와 ability를 원자적으로 교체한다."""
+    """Atomically replace a roster slot's identity and ability at a dead-ball chunk boundary."""
 
     return _apply_substitution(
         state,
@@ -487,13 +509,13 @@ def _apply_bench_substitution(
     limits: ManagementLimits = DEFAULT_MANAGEMENT_LIMITS,
     sampling: RosterSampling = DEFAULT_ROSTER_SAMPLING,
 ) -> BenchSubstitutionResult:
-    """등록 bench index를 authoritative profile로 변환해 한 slot을 교체한다."""
+    """Convert a registered bench index to an authoritative profile and substitute one slot."""
 
     if bench.valid.ndim != 2 or bench.valid.shape[0] != 2:
-        raise ValueError("bench field는 [2, bench_capacity] shape여야 한다")
+        raise ValueError("bench fields must have shape [2, bench_capacity]")
     for leaf in jax.tree.leaves(bench):
         if leaf.shape != bench.valid.shape:
-            raise ValueError("모든 bench field는 같은 shape여야 한다")
+            raise ValueError("all bench fields must have the same shape")
     width = bench.valid.shape[1]
     if width == 0:
         return BenchSubstitutionResult(state, roster, manager, bench, jnp.bool_(False))
@@ -554,7 +576,7 @@ def apply_bench_substitution(
     limits: ManagementLimits = DEFAULT_MANAGEMENT_LIMITS,
     sampling: RosterSampling = DEFAULT_ROSTER_SAMPLING,
 ) -> BenchSubstitutionResult:
-    """등록 bench index를 authoritative profile로 변환해 한 slot을 교체한다."""
+    """Convert a registered bench index to an authoritative profile and substitute one slot."""
 
     return _apply_bench_substitution(
         state,
@@ -579,25 +601,25 @@ def apply_bench_substitutions(
     limits: ManagementLimits = DEFAULT_MANAGEMENT_LIMITS,
     sampling: RosterSampling = DEFAULT_ROSTER_SAMPLING,
 ) -> BenchSubstitutionBatchResult:
-    """한 team의 여러 bench 교체를 한 window에서 전부 적용하거나 전부 거부한다.
+    """Apply all of a team's bench substitutions in one window, or reject them all.
 
-    요청 폭은 static compile shape다. ``enabled=False``인 slot은 padding이며, 활성
-    요청의 team은 모두 같아야 한다. 이 함수는 management 경계 전용이므로 일반
-    physics rollout graph에는 포함되지 않는다.
+    The request width is a static compile shape. Slots with ``enabled=False`` are padding, and
+    all active requests must belong to the same team. This function is for the management
+    boundary only, so it is not part of the regular physics rollout graph.
     """
 
     _validate_match_setup(state, setup)
     if bench.valid.ndim != 2 or bench.valid.shape[0] != 2:
-        raise ValueError("bench field는 [2, bench_capacity] shape여야 한다")
+        raise ValueError("bench fields must have shape [2, bench_capacity]")
     for leaf in jax.tree.leaves(bench):
         if leaf.shape != bench.valid.shape:
-            raise ValueError("모든 bench field는 같은 shape여야 한다")
+            raise ValueError("all bench fields must have the same shape")
     shape = request.enabled.shape
     if request.enabled.ndim != 1:
-        raise ValueError("batch substitution request는 rank-1이어야 한다")
+        raise ValueError("batch substitution request must be rank-1")
     for leaf in jax.tree.leaves(request):
         if leaf.shape != shape:
-            raise ValueError("batch substitution request field는 같은 shape여야 한다")
+            raise ValueError("batch substitution request fields must have the same shape")
     if shape[0] == 0:
         return BenchSubstitutionBatchResult(
             state, roster, manager, bench, jnp.bool_(False), jnp.int32(0), setup
@@ -612,8 +634,8 @@ def apply_bench_substitutions(
     transaction_team = team[first_slot]
     coherent_team = jnp.all((~enabled) | (team == transaction_team))
 
-    # 같은 pitch slot이나 bench slot을 한 transaction에서 두 번 바꾸는 요청은
-    # 순서 의존성이 생기므로 사전에 원자적으로 거부한다.
+    # Requests that change the same pitch slot or bench slot twice in one transaction
+    # would depend on order, so they are rejected atomically up front.
     distinct_pair = ~jnp.eye(shape[0], dtype=jnp.bool_)
     enabled_pair = enabled[:, None] & enabled[None, :] & distinct_pair
     duplicate_outgoing = jnp.any(
@@ -714,7 +736,7 @@ def apply_acting_goalkeeper(
     *,
     setup: MatchSetup,
 ) -> ActingGoalkeeperResult:
-    """Management stoppage에서 active teammate 한 명을 goalkeeper로 지정한다."""
+    """Designate one active teammate as goalkeeper at a management stoppage."""
 
     _validate_match_setup(state, setup)
     count = state.players.position.shape[0]

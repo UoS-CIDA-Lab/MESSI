@@ -1,4 +1,4 @@
-"""학습·정책용 observation과 match-level environment API."""
+"""Observation for training and policies, and the match-level environment API."""
 
 from messi.environment.clock import MatchClock, match_clock, regulation_elapsed_ticks
 from messi.environment.episode import (

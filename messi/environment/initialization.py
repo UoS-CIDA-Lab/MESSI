@@ -1,4 +1,4 @@
-"""Production match reset 경계의 roster, bench와 dynamic state 초기화."""
+"""Roster, bench and dynamic-state initialisation at the production match-reset boundary."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ from messi.core.state import (
     RestartReleaseProvenance,
     RestartState,
     State,
+    empty_policy_memory,
     initial_player_body_forward,
 )
 from messi.environment.episode import (
@@ -66,7 +67,7 @@ def reset_environment(
     ball: BallGeometry = BallGeometry(),
     field_half_extent: tuple[float, float] = (52.5, 34.0),
 ) -> ResetResult:
-    """한 경기의 고정 roster와 pre-kickoff dynamic state를 생성한다."""
+    """Build one match's fixed roster and pre-kickoff dynamic state."""
 
     validate_prng_key(key)
     field_half_extent = require_float32_field_half_extent(field_half_extent)
@@ -129,7 +130,7 @@ def reset_environment(
         or not isinstance(kickoff_team, Integral)
         or int(kickoff_team) not in (0, 1)
     ):
-        raise ValueError("kickoff_team은 0, 1 또는 None이어야 한다")
+        raise ValueError("kickoff_team must be 0, 1 or None")
     kickoff_team = int(kickoff_team)
 
     roster = realized.roster
@@ -149,10 +150,13 @@ def reset_environment(
         sent_off=jnp.zeros(count, dtype=jnp.bool_),
         stamina_long=jnp.ones(count, dtype=jnp.float32),
         stamina_short=jnp.ones(count, dtype=jnp.float32),
+        stamina_short_slow=jnp.ones(count, dtype=jnp.float32),
         challenge_recovery_substeps=jnp.zeros(count, dtype=jnp.int32),
         contact_lock_substeps=jnp.zeros(count, dtype=jnp.int32),
         aerial_recovery_substeps=jnp.zeros(count, dtype=jnp.int32),
+        dive_recovery_substeps=jnp.zeros(count, dtype=jnp.int32),
         possession_loss_lock_substeps=jnp.zeros(count, dtype=jnp.int32),
+        possession_loss_recovery_substeps=jnp.zeros(count, dtype=jnp.int32),
         yellow_cards=jnp.zeros(count, dtype=jnp.int32),
     )
     eligible = _kickoff_taker_candidates(active, roster, kickoff_team)
@@ -176,6 +180,10 @@ def reset_environment(
             control_ticks=jnp.int32(0),
             episode_start_tick=jnp.int32(-1),
             last_contact=empty_contact_result(),
+            pressure_owner=jnp.int32(NO_PLAYER),
+            pressure_actor=jnp.int32(NO_PLAYER),
+            pressure_seconds=jnp.float32(0.0),
+            touch_age_substeps=jnp.int32(0),
         ),
         restart=RestartState(
             kind=jnp.int32(RK_KICKOFF),
@@ -206,6 +214,7 @@ def reset_environment(
         penalty_completion_team=jnp.int32(NO_TEAM),
         restart_layout_ready=jnp.bool_(False),
         restart_taker_approach=jnp.bool_(False),
+        policy_memory=empty_policy_memory(count),
     )
     return ResetResult(
         state=state,

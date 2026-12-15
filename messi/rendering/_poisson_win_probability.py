@@ -1,4 +1,4 @@
-"""Phase-specific Poisson rates fitted from the Phase S training matches."""
+"""Phase-specific Poisson goal rates for the win-probability display."""
 
 RATE_CURVE_SCHEMA = "messi.poisson-win-probability-rates/1"
 

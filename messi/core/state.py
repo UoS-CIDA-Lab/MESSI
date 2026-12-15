@@ -1,4 +1,4 @@
-"""physics carry와 rollout-invariant roster를 분리한 immutable JAX state."""
+"""Immutable JAX state that separates the physics carry from the rollout-invariant roster."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from messi.core.contact import ContactResult
 
 
 class BallState(NamedTuple):
-    """매 physics substep에서 변할 수 있는 ball state."""
+    """Ball state that may change every physics substep."""
 
     position: jax.Array
     velocity: jax.Array
@@ -20,7 +20,7 @@ class BallState(NamedTuple):
 
 
 class RosterState(NamedTuple):
-    """한 uninterrupted rollout chunk에서 불변인 player identity와 ability."""
+    """Player identity and ability, constant within one uninterrupted rollout chunk."""
 
     team_id: jax.Array
     player_id: jax.Array
@@ -36,7 +36,7 @@ class RosterState(NamedTuple):
 
 
 class PlayerState(NamedTuple):
-    """physics와 rules가 갱신하는 player별 dynamic carry."""
+    """Per-player dynamic carry updated by physics and rules."""
 
     position: jax.Array
     velocity: jax.Array
@@ -45,27 +45,38 @@ class PlayerState(NamedTuple):
     sent_off: jax.Array
     stamina_long: jax.Array
     stamina_short: jax.Array
+    # Slow store of short-term stamina. stamina_short is the weighted sum of both stores.
+    stamina_short_slow: jax.Array
     challenge_recovery_substeps: jax.Array
     contact_lock_substeps: jax.Array
     aerial_recovery_substeps: jax.Array
+    # Time left for a goalkeeper to get up after a dive. Only lowers the speed cap.
+    dive_recovery_substeps: jax.Array
     possession_loss_lock_substeps: jax.Array
+    # Substeps left in the whole dispossession window (lock + recovery,
+    # ContactResponsePhysics.possession_loss_recovery_s). After the lock the player's
+    # contact attempts succeed only with a probability that rises to 1 over the recovery.
+    possession_loss_recovery_substeps: jax.Array
     yellow_cards: jax.Array
 
     @property
     def active(self) -> jax.Array:
-        """현재 physics와 rules에 참여하는 player mask."""
+        """Mask of players currently taking part in physics and rules."""
 
         return self.on_pitch & (~self.sent_off)
 
 
-class PossessionState(NamedTuple):
-    """현재 control과 그 원인이 된 마지막 contact.
+TOUCH_AGE_CAP = 1 << 20
 
-    ``control_ticks``는 마지막 control touch로부터의 tick이므로 같은 선수가 드리블 중
-    새 ``CONTROL/TRAP``을 성공시키면 1로 다시 시작한다. ``episode_start_tick``은 그와
-    달리 같은 team·player가 공을 유지하는 동안 바뀌지 않는 소유 에피소드의 시작
-    ``control_tick``이며, 소유가 없으면 ``-1``이다. 두 값은 서로 다른 질문에 답하므로
-    함께 보존한다.
+
+class PossessionState(NamedTuple):
+    """Current control and the last contact that caused it.
+
+    ``control_ticks`` counts ticks since the last control touch, so it restarts at 1 when
+    the same player completes a new ``CONTROL/TRAP`` while dribbling. ``episode_start_tick``
+    is instead the ``control_tick`` at which the possession episode began; it stays fixed
+    while the same team and player keep the ball, and is ``-1`` without possession. The two
+    answer different questions, so both are kept.
     """
 
     team: jax.Array
@@ -74,10 +85,17 @@ class PossessionState(NamedTuple):
     control_ticks: jax.Array
     episode_start_tick: jax.Array
     last_contact: ContactResult
+    pressure_owner: jax.Array
+    pressure_actor: jax.Array
+    pressure_seconds: jax.Array
+    # Physics substeps since any player last touched the ball (applied contact,
+    # passive body hit, restart release, goalkeeper release). Saturates at
+    # TOUCH_AGE_CAP. A goalkeeper's catch chance depends on this reaction time.
+    touch_age_substeps: jax.Array
 
 
 class RestartState(NamedTuple):
-    """pending 또는 active restart의 causal state."""
+    """Causal state of a pending or active restart."""
 
     kind: jax.Array
     team: jax.Array
@@ -88,7 +106,7 @@ class RestartState(NamedTuple):
 
 
 class RestartReleaseProvenance(NamedTuple):
-    """retouch와 direct-goal rule에 필요한 restart release 사실."""
+    """Restart release facts needed by the retouch and direct-goal rules."""
 
     active: jax.Array
     untouched: jax.Array
@@ -100,8 +118,34 @@ class RestartReleaseProvenance(NamedTuple):
     release_mechanism: jax.Array
 
 
+POLICY_MEMORY_SLOTS = 8
+
+
+class PolicyMemory(NamedTuple):
+    """Scratch memory of a stateful controller, carried by the environment unread.
+
+    The physics never reads or writes it. A kernel running a policy that updates memory writes the policy's
+    returned memory into the state before the transition; reset and halftime zero it. Per player and per
+    team, POLICY_MEMORY_SLOTS int32 and float32 slots whose meaning belongs to the policy.
+    """
+
+    player_int: jax.Array
+    player_float: jax.Array
+    team_int: jax.Array
+    team_float: jax.Array
+
+
+def empty_policy_memory(player_count: int) -> PolicyMemory:
+    return PolicyMemory(
+        player_int=jnp.zeros((player_count, POLICY_MEMORY_SLOTS), jnp.int32),
+        player_float=jnp.zeros((player_count, POLICY_MEMORY_SLOTS), jnp.float32),
+        team_int=jnp.zeros((2, POLICY_MEMORY_SLOTS), jnp.int32),
+        team_float=jnp.zeros((2, POLICY_MEMORY_SLOTS), jnp.float32),
+    )
+
+
 class State(NamedTuple):
-    """observation·event·roster를 제외한 authoritative dynamic rollout carry."""
+    """Authoritative dynamic rollout carry, excluding observation, events and roster."""
 
     control_tick: jax.Array
     ball: BallState
@@ -122,13 +166,15 @@ class State(NamedTuple):
     penalty_completion_team: jax.Array
     restart_layout_ready: jax.Array
     restart_taker_approach: jax.Array
+    # Controller scratch memory (PolicyMemory); None in hand-built test states.
+    policy_memory: PolicyMemory | None = None
 
 
 def initial_player_body_forward(
     team_id: jax.Array,
     attack_direction: jax.Array,
 ) -> jax.Array:
-    """team attack direction에서 seam 없는 initial body direction을 만든다."""
+    """Build a seamless initial body direction from the team attack direction."""
 
     team_direction = attack_direction[team_id]
     return jnp.stack((team_direction, jnp.zeros_like(team_direction)), axis=-1).astype(
@@ -137,14 +183,14 @@ def initial_player_body_forward(
 
 
 def body_forward_from_angle(angle: jax.Array) -> jax.Array:
-    """scalar angle을 unit body-forward vector로 변환한다."""
+    """Convert a scalar angle into a unit body-forward vector."""
 
     angle = jnp.asarray(angle, dtype=jnp.float32)
     return jnp.stack((jnp.cos(angle), jnp.sin(angle)), axis=-1).astype(jnp.float32)
 
 
 def body_angle_from_forward(body_forward: jax.Array) -> jax.Array:
-    """body-forward vector의 geometric angle을 반환한다."""
+    """Return the geometric angle of a body-forward vector."""
 
     body_forward = jnp.asarray(body_forward, dtype=jnp.float32)
     return jnp.arctan2(body_forward[..., 1], body_forward[..., 0]).astype(jnp.float32)
@@ -153,6 +199,9 @@ def body_angle_from_forward(body_forward: jax.Array) -> jax.Array:
 __all__ = [
     "BallState",
     "PlayerState",
+    "POLICY_MEMORY_SLOTS",
+    "PolicyMemory",
+    "empty_policy_memory",
     "PossessionState",
     "RestartReleaseProvenance",
     "RestartState",

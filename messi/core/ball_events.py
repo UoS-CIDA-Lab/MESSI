@@ -1,4 +1,4 @@
-"""한 physics substep의 bounded chronological free-ball event solver."""
+"""Bounded chronological free-ball event solver for one physics substep."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from messi.core.indexed import set_at
 from messi.core.ball import (
     BallGeometry,
     BallPhysics,
@@ -32,6 +33,7 @@ from messi.core.passive_contact import (
     PassiveContactEvent,
     PassiveContactPhysics,
     apply_passive_contact,
+    passive_contact_segment,
     detect_passive_contact,
     empty_passive_contact_event,
 )
@@ -87,7 +89,7 @@ def _passive_contact_possible(
     player_start_position=None,
     player_path_delta=None,
 ):
-    """Exact solver를 안전하게 생략하기 위한 conservative player broad-phase."""
+    """Conservative player broad phase that lets the exact solver be skipped safely."""
 
     player_start_position = (
         players.position if player_start_position is None else player_start_position
@@ -97,14 +99,8 @@ def _passive_contact_possible(
         if player_path_delta is None
         else player_path_delta
     )
-    # Exact detector가 사용하는 모든 silhouette를 포함해야 한다. Leg envelope만
-    # 쓰면 valid custom torso가 더 클 때 broad-phase가 실제 충돌을 거짓으로
-    # 제외한다.
-    body_radius = max(
-        physics.torso_radius_m,
-        physics.head_radius_m,
-        0.5 * physics.shoulder_width_m + physics.leg_radius_m,
-    )
+    # Broad phase: the exact detector's body cylinder radius.
+    body_radius = physics.body_radius_m
     horizontal_radius = ball_geometry.radius_m + body_radius
     ball_low = jnp.minimum(ball.position[:2], predicted_ball.position[:2])
     ball_high = jnp.maximum(ball.position[:2], predicted_ball.position[:2])
@@ -142,7 +138,7 @@ def _goal_frame_possible(
     goal_geometry,
     physics,
 ):
-    """Post/crossbar exact roots 앞의 conservative swept AABB gate."""
+    """Conservative swept AABB gate in front of the exact post/crossbar roots."""
 
     radius = ball_geometry.radius_m + physics.frame_radius_m
     low = jnp.minimum(ball.position, predicted_ball.position)
@@ -183,11 +179,12 @@ def step_ball_events_chronological(
     passive_contact_physics: PassiveContactPhysics = PassiveContactPhysics(),
     collect_events: bool = False,
 ) -> ChronologicalBallStep:
-    """Passive contact·woodwork·boundary를 하나의 bounded timeline으로 처리한다.
+    """Process passive contact, woodwork and boundary on one bounded timeline.
 
-    Event가 없으면 ``while_loop`` body는 한 번만 실행된다. 최대 세 nonterminal event를
-    적용하며, 네 번째가 검출되면 unchecked remainder를 전개하지 않고 fail-closed한다.
-    Boundary는 terminal이므로 slot을 소비하지 않고 즉시 종료한다.
+    Without events the ``while_loop`` body runs once. At most three nonterminal events are
+    applied; if a fourth is detected the step fails closed instead of advancing the
+    unchecked remainder. A boundary crossing is terminal, so it ends the step at once
+    without using a slot.
     """
 
     dtype = ball.position.dtype
@@ -204,23 +201,23 @@ def step_ball_events_chronological(
         else jnp.asarray(player_path_delta, dtype=dtype)
     )
     if player_start_position.shape != players.position.shape:
-        raise ValueError("player_start_position shape는 players.position과 같아야 한다")
+        raise ValueError("player_start_position shape must equal players.position")
     if player_path_delta.shape != players.position.shape:
-        raise ValueError("player_path_delta shape는 players.position과 같아야 한다")
+        raise ValueError("player_path_delta shape must equal players.position")
     excluded_actor_mask = (
         jnp.zeros(player_count, dtype=jnp.bool_)
         if excluded_actor_mask is None
         else jnp.asarray(excluded_actor_mask, dtype=jnp.bool_)
     )
     if excluded_actor_mask.shape != (player_count,):
-        raise ValueError("excluded_actor_mask는 player축 bool mask여야 한다")
+        raise ValueError("excluded_actor_mask must be a bool mask over the player axis")
     rule_actor_mask = (
         jnp.zeros(player_count, dtype=jnp.bool_)
         if rule_actor_mask is None
         else jnp.asarray(rule_actor_mask, dtype=jnp.bool_)
     )
     if rule_actor_mask.shape != (player_count,):
-        raise ValueError("rule_actor_mask는 player축 bool mask여야 한다")
+        raise ValueError("rule_actor_mask must be a bool mask over the player axis")
     initial_predicted = step_free_ball(
         ball,
         dt=total_dt,
@@ -286,13 +283,14 @@ def step_ball_events_chronological(
             & (carry.iteration <= MAX_NONTERMINAL_BALL_EVENTS)
         )
 
-    def iteration(carry: _BallEventCarry):
-        predicted = step_free_ball(
-            carry.ball,
-            dt=carry.remaining_dt,
-            geometry=ball_geometry,
-            physics=ball_physics,
-        )
+    def iteration(carry: _BallEventCarry, predicted=None):
+        if predicted is None:
+            predicted = step_free_ball(
+                carry.ball,
+                dt=carry.remaining_dt,
+                geometry=ball_geometry,
+                physics=ball_physics,
+            )
         path_delta = predicted.position - carry.ball.position
         elapsed_fraction = jnp.where(
             total_dt > 0.0, 1.0 - carry.remaining_dt / total_dt, 0.0
@@ -373,13 +371,12 @@ def step_ball_events_chronological(
                 jnp.where(use_boundary, boundary.position, predicted.position),
             ),
         )
-        # Detector가 찾은 event 시각의 속도·spin을 response에 전달한다. 이전에는
-        # substep 끝까지 적분한 ``predicted``의 속도를 event 위치에 붙여, drag와
-        # gravity가 충돌 뒤의 시간까지 선반영되는 chronology 오류가 있었다.
+        # Pass the velocity and spin at the detected event time to the response, so drag
+        # and gravity after the collision are not applied early.
         event_dt = carry.remaining_dt * jnp.clip(fraction, 0.0, 1.0)
-        # Event detector의 한 segment는 smooth swept path로 정의된다. Turf impact는
-        # ``step_free_ball``의 segment endpoint 생성 단계에서 처리되므로 여기서는
-        # 같은 smooth force kernel만 event 시각까지 적용해 response state를 만든다.
+        # A detector segment is a smooth swept path. Turf impact is handled when
+        # ``step_free_ball`` builds the segment endpoint, so here only the same smooth
+        # force kernel is applied up to the event time to build the response state.
         at_event = advance_ball_smooth(
             carry.ball,
             dt=event_dt,
@@ -399,6 +396,13 @@ def step_ball_events_chronological(
                 )
             ),
             physics=passive_contact_physics,
+            ball_mass_kg=ball_physics.mass_kg,
+            segment=passive_contact_segment(
+                passive,
+                roster.height[jnp.clip(passive.actor, 0, player_count - 1)],
+                ball_radius_m=ball_geometry.radius_m,
+                physics=passive_contact_physics,
+            ),
         )
         woodwork_ball = apply_goal_frame_contact(
             at_event,
@@ -472,7 +476,7 @@ def step_ball_events_chronological(
             boundary,
             carry.boundary,
         )
-        excluded_mask = carry.excluded_actor_mask.at[safe_actor].set(
+        excluded_mask = set_at(carry.excluded_actor_mask, safe_actor, 
             carry.excluded_actor_mask[safe_actor] | applied_passive
         )
         return _BallEventCarry(
@@ -496,7 +500,17 @@ def step_ball_events_chronological(
             ).astype(jnp.int32),
         )
 
-    final = lax.while_loop(pending, iteration, initial)
+    # The first event check runs outside the loop: most substeps with any candidate event need one step, and under
+    # vmap a while loop pays a device-to-host predicate copy per trip. One loop step is ``iteration`` where
+    # ``pending`` holds and the carry otherwise, so the peeled step is that select.
+    first_pending = pending(initial)
+    # Where the first step is pending, its ball and remaining time are still the substep's start ball and full dt,
+    # so its free flight is initial_predicted.
+    first = iteration(initial, initial_predicted)
+    peeled = jax.tree.map(
+        lambda stepped, kept: jnp.where(first_pending, stepped, kept), first, initial
+    )
+    final = lax.while_loop(pending, iteration, peeled)
     passive = final.passive
     woodwork = final.woodwork
     event_budget_exhausted = final.event_budget_exhausted

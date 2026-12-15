@@ -1,4 +1,4 @@
-"""match clock, halftime, reward와 absorbing termination wrapper."""
+"""Match clock, halftime, reward and absorbing-termination wrapper."""
 
 import math
 import numbers
@@ -18,9 +18,14 @@ from messi.core.constants import (
 )
 from messi.core.contact import MECHANISM_NONE, empty_contact_result
 from messi.core.geometry import BallGeometry
+from messi.core.movement import PlayerPhysics
 from messi.core.restart import restart_active
 from messi.core.roster import validate_player_capacity
-from messi.core.stamina import ShortStamina, recover_short_stamina_at_rest
+from messi.core.stamina import (
+    LongStamina,
+    ShortStamina,
+    recover_short_stamina_at_rest,
+)
 from messi.core.state import initial_player_body_forward
 from messi.core.timebase import DEFAULT_TIMEBASE, Timebase
 from messi.core.transition import (
@@ -40,12 +45,12 @@ class MatchConfig:
     fulltime_seconds: float = 90.0 * 60.0
     halftime_enabled: bool = True
     minimum_players_per_team: int = 7
-    maximum_added_time_seconds_per_period: float = 10.0 * 60.0
+    maximum_added_time_seconds_per_period: float = 5.0 * 60.0
     halftime_interval_s: float = 15.0 * 60.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.halftime_enabled, bool):
-            raise TypeError("halftime_enabled는 bool이어야 한다")
+            raise TypeError("halftime_enabled must be a bool")
         for name in (
             "fulltime_seconds",
             "maximum_added_time_seconds_per_period",
@@ -57,13 +62,13 @@ class MatchConfig:
                 or isinstance(value, bool)
                 or not math.isfinite(value)
             ):
-                raise TypeError(f"{name}은 유한한 실수여야 한다")
+                raise TypeError(f"{name} must be a finite real number")
         if self.fulltime_seconds <= 0.0:
-            raise ValueError("fulltime_seconds는 양수여야 한다")
+            raise ValueError("fulltime_seconds must be positive")
         if self.maximum_added_time_seconds_per_period < 0.0:
-            raise ValueError("maximum_added_time_seconds_per_period는 0 이상이어야 한다")
+            raise ValueError("maximum_added_time_seconds_per_period must be non-negative")
         if not 0.0 <= self.halftime_interval_s <= 15.0 * 60.0:
-            raise ValueError("halftime_interval_s는 [0, 900] 범위여야 한다")
+            raise ValueError("halftime_interval_s must be in [0, 900]")
         if self.halftime_enabled:
             value = self.halftime_seconds
             if (
@@ -71,18 +76,18 @@ class MatchConfig:
                 or isinstance(value, bool)
                 or not math.isfinite(value)
             ):
-                raise TypeError("halftime_seconds는 유한한 실수여야 한다")
+                raise TypeError("halftime_seconds must be a finite real number")
             if value <= 0.0 or value >= self.fulltime_seconds:
-                raise ValueError("halftime_seconds는 0보다 크고 fulltime보다 작아야 한다")
+                raise ValueError("halftime_seconds must be greater than 0 and less than fulltime")
         else:
             object.__setattr__(self, "halftime_seconds", float(self.fulltime_seconds))
         if (
             not isinstance(self.minimum_players_per_team, numbers.Integral)
             or isinstance(self.minimum_players_per_team, bool)
         ):
-            raise TypeError("minimum_players_per_team은 정수여야 한다")
+            raise TypeError("minimum_players_per_team must be an integer")
         if not 0 <= self.minimum_players_per_team <= 11:
-            raise ValueError("minimum_players_per_team은 0..11이어야 한다")
+            raise ValueError("minimum_players_per_team must be in 0..11")
 
     def ticks(self, timebase: Timebase = DEFAULT_TIMEBASE) -> tuple[int, int]:
         fulltime = timebase.control_steps_for(self.fulltime_seconds, minimum=1)
@@ -92,9 +97,9 @@ class MatchConfig:
             else fulltime
         )
         if fulltime > MAX_REGULATION_CONTROL_TICKS:
-            raise ValueError("fulltime이 지원하는 model-clock 상한을 넘는다")
+            raise ValueError("fulltime exceeds the supported model-clock limit")
         if self.halftime_enabled and halftime >= fulltime:
-            raise ValueError("halftime은 fulltime보다 앞서야 한다")
+            raise ValueError("halftime must come before fulltime")
         return halftime, fulltime
 
     def maximum_added_time_ticks(
@@ -104,14 +109,22 @@ class MatchConfig:
             self.maximum_added_time_seconds_per_period
         )
         if ticks > MAX_REGULATION_CONTROL_TICKS:
-            raise ValueError("added time이 지원하는 model-clock 상한을 넘는다")
+            raise ValueError("added time exceeds the supported model-clock limit")
         return ticks
+
+    def maximum_match_control_ticks(
+        self, timebase: Timebase = DEFAULT_TIMEBASE
+    ) -> int:
+        """Bound the full match by regulation plus each period's added time."""
+        _, fulltime = self.ticks(timebase)
+        periods = 2 if self.halftime_enabled else 1
+        return fulltime + periods * self.maximum_added_time_ticks(timebase)
 
 
 DEFAULT_MATCH_CONFIG = MatchConfig()
 _DEFAULT_BALL_GEOMETRY = BallGeometry()
 
-# float32 model-clock round trip과 int32 wall-clock headroom을 보장한다.
+# Guarantees a float32 model-clock round trip and int32 wall-clock headroom.
 MAX_REGULATION_CONTROL_TICKS = 1 << 20
 MAX_WALL_CONTROL_TICKS = (1 << 22) - 1
 
@@ -139,7 +152,7 @@ class MatchTransition(NamedTuple):
 
 
 class MatchStatus(NamedTuple):
-    """현재 authoritative state의 종료 상태."""
+    """Termination status of the current authoritative state."""
 
     terminated: jax.Array
     truncated: jax.Array
@@ -166,7 +179,7 @@ def make_match_setup(initial_state) -> MatchSetup:
 
 
 def _kickoff_taker_candidates(active, roster, kickoff_team) -> jax.Array:
-    """Active outfield teammate를 우선하고 없으면 goalkeeper까지 허용한다."""
+    """Prefer an active outfield teammate; fall back to the goalkeeper if none."""
 
     teammate = active & (roster.team_id == kickoff_team)
     outfield = teammate & (~roster.is_goalkeeper)
@@ -174,28 +187,28 @@ def _kickoff_taker_candidates(active, roster, kickoff_team) -> jax.Array:
 
 
 def _validate_match_setup(state, setup: MatchSetup) -> None:
-    """MatchSetup의 static player축 contract를 physics 호출 전에 검증한다."""
+    """Validate the static player-axis contract of MatchSetup before calling physics."""
 
     if not isinstance(setup, MatchSetup):
-        raise TypeError("setup은 MatchSetup이어야 한다")
+        raise TypeError("setup must be a MatchSetup")
     player_count = state.players.position.shape[0]
     if setup.second_half_positions.shape != (player_count, 2):
-        raise ValueError("setup.second_half_positions shape는 [player, 2]여야 한다")
+        raise ValueError("setup.second_half_positions shape must be [player, 2]")
     if setup.second_half_distance_squared.shape != (player_count,):
         raise ValueError(
-            "setup.second_half_distance_squared shape는 player축과 같아야 한다"
+            "setup.second_half_distance_squared shape must match the player axis"
         )
     if setup.second_half_kickoff_team.shape != ():
-        raise ValueError("setup.second_half_kickoff_team은 scalar여야 한다")
+        raise ValueError("setup.second_half_kickoff_team must be a scalar")
 
 
 def _validate_match_capacity(state, config: MatchConfig) -> None:
-    """정적 roster capacity와 경기 최소 선수 설정의 호환성을 검증한다."""
+    """Check that the static roster capacity is compatible with the match minimum-player setting."""
 
     players_per_team = validate_player_capacity(state.players.position.shape[0])
     if config.minimum_players_per_team > players_per_team:
         raise ValueError(
-            "minimum_players_per_team은 static players_per_team 이하여야 한다"
+            "minimum_players_per_team must not exceed the static players_per_team"
         )
 
 
@@ -206,7 +219,7 @@ def match_status(
     config: MatchConfig = DEFAULT_MATCH_CONFIG,
     timebase: Timebase = DEFAULT_TIMEBASE,
 ) -> MatchStatus:
-    """새 physics step 없이 현재 state의 종료 조건을 계산한다."""
+    """Compute the termination conditions of the current state without a new physics step."""
 
     _validate_match_capacity(state, config)
     halftime_tick, fulltime_tick = config.ticks(timebase)
@@ -246,8 +259,8 @@ def match_status(
             fulltime_tick + maximum_added_ticks
         )
     wall_clock_exhausted = state.control_tick >= jnp.int32(MAX_WALL_CONTROL_TICKS)
-    # Regulation 경계에서는 진행 중인 penalty의 causal completion을 기다리지만,
-    # configured wall-time 상한은 penalty 상태와 무관한 절대 종료 경계다.
+    # At the regulation boundary we wait for the causal completion of a penalty in progress,
+    # but the configured wall-time limit is an absolute end boundary regardless of penalties.
     truncated = (
         (regulation_elapsed_ticks(state) >= fulltime_tick)
         & (~penalty_incomplete)
@@ -291,6 +304,12 @@ def _halftime_state(
     reset_body_forward = initial_player_body_forward(
         roster.team_id, second_half_attack_direction
     )
+    rested_short, rested_short_slow = recover_short_stamina_at_rest(
+        state.players.stamina_short,
+        state.players.stamina_short_slow,
+        halftime_interval_s,
+        short=short_stamina,
+    )
     players = state.players._replace(
         position=jnp.where(
             reset_player[:, None],
@@ -306,13 +325,10 @@ def _halftime_state(
             reset_player[:, None], reset_body_forward, state.players.body_forward
         ),
         stamina_short=jnp.where(
-            reset_player,
-            recover_short_stamina_at_rest(
-                state.players.stamina_short,
-                halftime_interval_s,
-                short=short_stamina,
-            ),
-            state.players.stamina_short,
+            reset_player, rested_short, state.players.stamina_short
+        ),
+        stamina_short_slow=jnp.where(
+            reset_player, rested_short_slow, state.players.stamina_short_slow
         ),
         challenge_recovery_substeps=jnp.where(
             halftime,
@@ -329,10 +345,20 @@ def _halftime_state(
             jnp.zeros_like(state.players.aerial_recovery_substeps),
             state.players.aerial_recovery_substeps,
         ),
+        dive_recovery_substeps=jnp.where(
+            halftime,
+            jnp.zeros_like(state.players.dive_recovery_substeps),
+            state.players.dive_recovery_substeps,
+        ),
         possession_loss_lock_substeps=jnp.where(
             halftime,
             jnp.zeros_like(state.players.possession_loss_lock_substeps),
             state.players.possession_loss_lock_substeps,
+        ),
+        possession_loss_recovery_substeps=jnp.where(
+            halftime,
+            jnp.zeros_like(state.players.possession_loss_recovery_substeps),
+            state.players.possession_loss_recovery_substeps,
         ),
     )
     ball = state.ball._replace(
@@ -379,6 +405,9 @@ def _halftime_state(
         episode_start_tick=select(
             jnp.int32(-1), state.possession.episode_start_tick
         ),
+        pressure_owner=select(jnp.int32(NO_PLAYER), state.possession.pressure_owner),
+        pressure_actor=select(jnp.int32(NO_PLAYER), state.possession.pressure_actor),
+        pressure_seconds=select(jnp.float32(0.0), state.possession.pressure_seconds),
         previous_team=select(jnp.int32(NO_TEAM), state.possession.previous_team),
         last_contact=jax.tree.map(
             lambda empty, old: select(empty, old),
@@ -400,7 +429,12 @@ def _halftime_state(
             jnp.int32(MECHANISM_NONE), state.restart_release.release_mechanism
         ),
     )
+    policy_memory = (
+        None if state.policy_memory is None
+        else jax.tree.map(lambda m: jnp.where(halftime, jnp.zeros_like(m), m), state.policy_memory)
+    )
     return state._replace(
+        policy_memory=policy_memory,
         players=players,
         ball=ball,
         restart=restart,
@@ -449,7 +483,7 @@ def _finish_match_transition(
     short_stamina: ShortStamina = ShortStamina(),
     ball_geometry: BallGeometry = _DEFAULT_BALL_GEOMETRY,
 ) -> MatchTransition:
-    """Control physics 결과에 match clock과 종료 규칙을 적용한다."""
+    """Apply the match clock and termination rules to the control-physics result."""
     halftime_tick, _ = config.ticks(timebase)
     maximum_added_ticks = config.maximum_added_time_ticks(timebase)
     dead_ball_increment = restart_active(state.restart.kind) & (
@@ -495,8 +529,8 @@ def _finish_match_transition(
     )
     score_delta = stepped.score - state.score
     reward = jnp.asarray(
-        (2 * score_delta[0] - score_delta[1],
-         2 * score_delta[1] - score_delta[0]),
+        (score_delta[0] - score_delta[1],
+         score_delta[1] - score_delta[0]),
         dtype=jnp.float32,
     )
     reward = jnp.where(already_done, jnp.zeros_like(reward), reward)
@@ -512,9 +546,9 @@ def _finish_match_transition(
 
 
 def _regulation_elapsed_fraction(state, *, config: MatchConfig, timebase: Timebase):
-    """Dead ball을 뺀 90분 진행도. Card 확률의 시간 조건으로 쓴다.
+    """Fraction of 90 minutes played, excluding dead ball. Used as the time condition of card probabilities.
 
-    이 값을 넘기지 않으면 기본값 0.0이 되어 card 확률이 경기 내내 상수가 된다.
+    If this value is not passed it defaults to 0.0 and card probabilities stay constant for the whole match.
     """
 
     reference = max(1, round(float(config.fulltime_seconds) * timebase.control_fps))
@@ -537,7 +571,7 @@ def transition_match(
     timebase: Timebase = DEFAULT_TIMEBASE,
     **kwargs,
 ) -> MatchTransition:
-    """observation을 만들지 않는 lean match-aware transition."""
+    """Lean match-aware transition that builds no observation."""
     _validate_match_setup(state, setup)
     _validate_match_capacity(state, config)
     short_stamina = kwargs.get("short_stamina", ShortStamina())
@@ -578,7 +612,7 @@ def transition_match_with_events(
     timebase: Timebase = DEFAULT_TIMEBASE,
     **kwargs,
 ) -> tuple[MatchTransition, ControlFrameResult]:
-    """Event Capture용 match transition과 compact receipt를 함께 반환한다."""
+    """Match transition plus compact receipt for event capture."""
     _validate_match_setup(state, setup)
     _validate_match_capacity(state, config)
     short_stamina = kwargs.get("short_stamina", ShortStamina())
@@ -628,7 +662,7 @@ def step_environment(
     timebase: Timebase = DEFAULT_TIMEBASE,
     **kwargs,
 ) -> EnvironmentStep:
-    """Match transition과 다음 state의 shared observation을 반환한다."""
+    """Match transition plus the shared observation of the next state."""
 
     transition = transition_match(
         state,
@@ -643,5 +677,12 @@ def step_environment(
     )
     return EnvironmentStep(
         transition,
-        observe_all(transition.state, roster, timebase=timebase),
+        observe_all(
+            transition.state,
+            roster,
+            timebase=timebase,
+            long_stamina=kwargs.get("long_stamina", LongStamina()),
+            short_stamina=kwargs.get("short_stamina", ShortStamina()),
+            player_physics=kwargs.get("player_physics", PlayerPhysics()),
+        ),
     )

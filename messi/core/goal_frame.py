@@ -1,4 +1,4 @@
-"""goal post와 crossbar의 swept capsule collision."""
+"""Swept capsule collision with goal posts and crossbar."""
 
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -6,6 +6,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
+from messi.core import vec
 from messi.core.ball import BallPhysics
 from messi.core.geometry import BallGeometry
 from messi.core.numeric import require_float32_representable
@@ -26,9 +27,14 @@ class GoalFrameEvent(NamedTuple):
 @dataclass(frozen=True, slots=True)
 class GoalFramePhysics:
     frame_radius_m: float = 0.06
-    # FootballWorld의 goal-frame 계수와 같은 값이다. 기존 0.55/0.72는 tangential
-    # retention 단순 반사용 계수였고 근거 기록이 없었다.
-    restitution: float = 0.68
+    # Normal restitution falls with the normal impact speed v_n:
+    # e(v_n) = clip(restitution_at_rest - restitution_speed_slope * v_n,
+    #               restitution_min, restitution_at_rest).
+    # Values follow published ball-on-rigid-surface restitution measurements
+    # (FIFA drop test; Wiart et al. 2011); see README "Goal frame".
+    restitution_at_rest: float = 0.88
+    restitution_speed_slope_per_mps: float = 0.007
+    restitution_min: float = 0.62
     friction: float = 0.35
 
     def __post_init__(self) -> None:
@@ -36,11 +42,24 @@ class GoalFramePhysics:
             "frame_radius_m", self.frame_radius_m
         )
         if not 0.01 <= radius <= 0.06:
-            raise ValueError("frame_radius_m은 [0.01, 0.06]m 범위여야 한다")
-        for name in ("restitution", "friction"):
+            raise ValueError("frame_radius_m must be in [0.01, 0.06] m")
+        for name in ("restitution_at_rest", "restitution_min", "friction"):
             value = require_float32_representable(name, getattr(self, name))
             if not 0.0 <= value <= 1.0:
-                raise ValueError(f"{name}은 [0, 1] 범위여야 한다")
+                raise ValueError(f"{name} must be in [0, 1]")
+        slope = require_float32_representable(
+            "restitution_speed_slope_per_mps", self.restitution_speed_slope_per_mps
+        )
+        if not 0.0 <= slope <= 0.1:
+            raise ValueError("restitution_speed_slope_per_mps must be in [0, 0.1]")
+        if self.restitution_min > self.restitution_at_rest:
+            raise ValueError("restitution_min must not exceed restitution_at_rest")
+
+    def restitution(self, normal_speed: jax.Array) -> jax.Array:
+        """Normal restitution at impact normal speed ``normal_speed`` (m/s, >= 0)."""
+
+        value = self.restitution_at_rest - self.restitution_speed_slope_per_mps * normal_speed
+        return jnp.clip(value, self.restitution_min, self.restitution_at_rest)
 
 
 DEFAULT_GOAL_FRAME_PHYSICS = GoalFramePhysics()
@@ -59,19 +78,20 @@ def empty_goal_frame_event(dtype=jnp.float32) -> GoalFrameEvent:
 
 
 def _swept_entry(origin, delta, centers, radius):
-    """[entry, exit] 구간으로 swept 접촉을 푼다.
+    """Solve swept contact as an [entry, exit] interval.
 
-    최소근만 보고 ``fraction >= 0``을 요구하면 substep 시작 시 이미 capsule과 겹친
-    공이 영구히 미검출된다. 겹친 상태는 ``entry < 0 <= exit``이므로 구간 교차로
-    판정하고, 움직이지 않는 공은 중심 거리로 직접 본다. 반환하는 마지막 값은
-    radial 도함수의 두 배로, 접촉 직후의 egress 상태를 거르는 데 쓴다.
+    Taking only the smaller root and requiring ``fraction >= 0`` would never detect a ball
+    that already overlaps the capsule at the start of the substep. An overlap has
+    ``entry < 0 <= exit``, so the test intersects intervals; a ball that does not move is
+    checked directly by centre distance. The last return value is twice the radial
+    derivative and is used to filter egress right after a contact.
     """
 
     offset = origin[None, :] - centers
-    quadratic = jnp.sum(delta * delta)
+    quadratic = vec.sum_squares(delta)
     moving = quadratic > 1.0e-12
-    linear = 2.0 * jnp.sum(offset * delta[None, :], axis=-1)
-    distance_squared = jnp.sum(offset * offset, axis=-1)
+    linear = 2.0 * vec.dot(offset, delta[None, :])
+    distance_squared = vec.sum_squares(offset)
     constant = distance_squared - radius * radius
     disc = linear * linear - 4.0 * quadratic * constant
     root = jnp.sqrt(jnp.maximum(disc, 0.0))
@@ -103,10 +123,10 @@ def detect_goal_frame_contact(
     physics=DEFAULT_GOAL_FRAME_PHYSICS,
 ) -> GoalFrameEvent:
     radius = ball_radius + physics.frame_radius_m
-    # IFAB는 goal 폭을 post 안쪽 면 사이로, 높이를 crossbar 아래 면까지로 정의한다.
-    # 따라서 frame의 축은 전달받은 내측 치수보다 frame 반지름만큼 바깥에 있어야
-    # 한다. 축을 내측 치수에 두면 개구부가 frame 반지름만큼 잠식돼 boundary의 득점
-    # 판정(0.5*width - ball_radius)과 어긋난다.
+    # IFAB defines goal width between the inner faces of the posts and height to the
+    # underside of the crossbar, so the frame axes sit one frame radius outside the given
+    # inner dimensions. Axes on the inner dimensions would shrink the opening by one frame
+    # radius and disagree with the boundary goal test (0.5*width - ball_radius).
     post_axis_y = goal_half_width + physics.frame_radius_m
     bar_axis_z = goal_height + physics.frame_radius_m
     post_centers = jnp.asarray(
@@ -140,8 +160,8 @@ def detect_goal_frame_contact(
     bar_normal = jnp.stack(
         (bar_offset[:, 0], jnp.zeros(2, position.dtype), bar_offset[:, 1]), axis=-1
     )
-    # Post와 crossbar 축이 만나는 네 모서리는 어느 capsule에도 속하지 않아 그대로
-    # 두면 공이 관통한다. 같은 반지름의 구 네 개로 접합부를 메운다.
+    # The four corners where post and crossbar axes meet belong to no capsule, so the ball
+    # would pass through them. Four spheres of the same radius fill the joints.
     corner_centers = jnp.asarray(
         (
             (-half_length, -post_axis_y, bar_axis_z),
@@ -158,15 +178,16 @@ def detect_goal_frame_contact(
     fraction = jnp.concatenate((post_t, bar_t, corner_t))
     normals = jnp.concatenate((post_normal, bar_normal, corner_offset), axis=0)
     kinds = jnp.asarray((1, 1, 1, 1, 2, 2, 1, 1, 1, 1), jnp.int32)
-    # 실제 충돌 직후 float32 반올림으로 중심이 표면에 남을 수 있다. 그것은 egress이지
-    # 새 충돌이 아니므로 자기 표면에서 밖으로 나가는 time-zero 후보만 버린다.
+    # Right after a real collision, float32 rounding can leave the centre on the surface.
+    # That is egress, not a new collision, so time-zero candidates leaving their own
+    # surface are dropped.
     radial = jnp.concatenate((post_radial, bar_radial, corner_radial))
     hit &= ~((fraction == 0.0) & (radial > 0.0))
     winner = jnp.argmin(jnp.where(hit, fraction, jnp.inf))
     occurred = jnp.any(hit)
     normal = normals[winner]
-    # 재구성된 상태가 축 위에서 정확히 시작하면 normal이 0이 된다. 그때는 진행
-    # 반대 방향을 사용한다.
+    # A reconstructed state starting exactly on an axis gives a zero normal; use the
+    # reverse of the travel direction then.
     reverse = -path_delta
     axis_normals = jnp.concatenate(
         (
@@ -182,9 +203,9 @@ def detect_goal_frame_contact(
         ),
         axis=0,
     )
-    degenerate = jnp.linalg.norm(normal) <= 1.0e-6
+    degenerate = vec.norm(normal) <= 1.0e-6
     normal = jnp.where(degenerate, axis_normals[winner], normal)
-    normal /= jnp.maximum(jnp.linalg.norm(normal), 1.0e-6)
+    normal /= jnp.maximum(vec.norm(normal), 1.0e-6)
     contact = position + fraction[winner] * path_delta
     return GoalFrameEvent(
         occurred,
@@ -203,12 +224,10 @@ def apply_goal_frame_contact(
     ball_geometry=_DEFAULT_BALL_GEOMETRY,
     ball_physics=_DEFAULT_BALL_PHYSICS,
 ):
-    """Frame impulse를 Coulomb 마찰로 풀어 spin과 속도를 함께 갱신한다.
+    """Resolve the frame impulse with Coulomb friction, updating spin and velocity together.
 
-    기존 구현은 ``retention * tangent - restitution * normal`` 단순 반사에 spin을
-    같은 비율로 줄이기만 해서, spin 먹은 슛이 post를 맞고 방향이 바뀌는 거동이
-    없었다. 지면 bounce(:mod:`messi.core.ball`)가 이미 쓰는 것과 같은
-    sticking/sliding impulse로 맞춘다.
+    Uses the same sticking/sliding impulse as the ground bounce (:mod:`messi.core.ball`),
+    so a spinning shot changes direction off the post.
     """
 
     normal = event.normal
@@ -216,16 +235,18 @@ def apply_goal_frame_contact(
     spin = ball.spin
     radius = jnp.asarray(ball_geometry.radius_m, dtype=velocity.dtype)
     inertia = jnp.asarray(ball_physics.inertia_ratio, dtype=velocity.dtype)
-    restitution = jnp.asarray(physics.restitution, dtype=velocity.dtype)
     friction = jnp.asarray(physics.friction, dtype=velocity.dtype)
 
-    normal_speed = jnp.dot(velocity, normal)
-    # 이미 frame에서 멀어지는 중이면 impulse를 다시 주지 않는다.
+    normal_speed = vec.dot(velocity, normal)
+    restitution = physics.restitution(jnp.maximum(-normal_speed, 0.0)).astype(
+        velocity.dtype
+    )
+    # No impulse when the ball is already moving away from the frame.
     approaching = event.occurred & (normal_speed < 0.0)
     tangential = velocity - normal_speed * normal
     slip = tangential - radius * jnp.cross(spin, normal)
-    slip = slip - jnp.dot(slip, normal) * normal
-    slip_speed = jnp.linalg.norm(slip)
+    slip = slip - vec.dot(slip, normal) * normal
+    slip_speed = vec.norm(slip)
     slip_direction = slip / jnp.maximum(slip_speed, 1.0e-9)
 
     normal_impulse = (1.0 + restitution) * jnp.maximum(-normal_speed, 0.0)
@@ -239,11 +260,11 @@ def apply_goal_frame_contact(
         inertia * radius, 1.0e-9
     )
 
-    # Impulse 근사가 에너지를 늘리지 않도록 보정한다.
+    # Keep the impulse approximation from adding energy.
     rotational = inertia * radius * radius
-    incoming = jnp.sum(velocity * velocity) + rotational * jnp.sum(spin * spin)
-    outgoing = jnp.sum(candidate_velocity * candidate_velocity) + (
-        rotational * jnp.sum(candidate_spin * candidate_spin)
+    incoming = vec.sum_squares(velocity) + rotational * vec.sum_squares(spin)
+    outgoing = vec.sum_squares(candidate_velocity) + (
+        rotational * vec.sum_squares(candidate_spin)
     )
     scale = jnp.sqrt(jnp.minimum(1.0, incoming / (outgoing + 1.0e-9)))
     candidate_velocity = candidate_velocity * scale

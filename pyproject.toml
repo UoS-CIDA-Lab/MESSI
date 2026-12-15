@@ -5,7 +5,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "messi"
 version = "0.0.1"
-description = "JAX-based football match environment with built-in rule-based policies"
+description = "JAX-based football match environment with a built-in rule-based policy"
+readme = "README.md"
+license = {text = "Apache-2.0"}
 requires-python = ">=3.11"
 dependencies = [
     "jax>=0.4.38",
@@ -25,7 +27,7 @@ addopts = "-ra"
 pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
-  "performance: compile, rollout, memory 또는 profiler 기반 성능 계측 test",
+  "performance: compile, rollout, memory or profiler measurements",
 ]
 
 [tool.ruff.lint]

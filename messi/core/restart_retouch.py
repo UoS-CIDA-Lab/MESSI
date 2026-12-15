@@ -1,4 +1,4 @@
-"""Restart taker의 금지된 두 번째 ball contact 판정."""
+"""Detection of a restart taker's prohibited second ball contact."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ _DEFAULT_BALL = BallGeometry()
 
 
 class RestartRetouchEvent(NamedTuple):
-    """한 physics substep에서 발생한 prohibited second touch."""
+    """Prohibited second touch that occurred in one physics substep."""
 
     occurred: jax.Array
     offender: jax.Array
@@ -83,7 +83,7 @@ def detect_restart_retouch(
     *,
     time_fraction: jax.Array = 1.0,
 ) -> RestartRetouchEvent:
-    """현재 realized contact가 taker의 금지된 두 번째 touch인지 판정한다."""
+    """Decide whether the current realized contact is the taker's prohibited second touch."""
 
     release = pre_contact_state.restart_release
     position = jnp.asarray(
@@ -161,7 +161,7 @@ def apply_indirect_restart(
     goal: GoalGeometry = _DEFAULT_GOAL,
     ball: BallGeometry = _DEFAULT_BALL,
 ) -> RestartRetouchResolution:
-    """이미 판정된 event를 공통 indirect free-kick state로 한 번만 적용한다."""
+    """Apply an already decided event once to the shared indirect free-kick state."""
 
     spot = _indirect_restart_spot(
         event.contact_position,
@@ -191,6 +191,9 @@ def apply_indirect_restart(
             player=jnp.int32(NO_PLAYER),
             previous_team=state.possession.team.astype(jnp.int32),
             control_ticks=jnp.int32(0),
+            pressure_owner=jnp.int32(NO_PLAYER),
+            pressure_actor=jnp.int32(NO_PLAYER),
+            pressure_seconds=jnp.float32(0.0),
         ),
         restart=state.restart._replace(
             kind=event.restart_kind,
@@ -243,7 +246,7 @@ def resolve_restart_retouch(
     goal: GoalGeometry = _DEFAULT_GOAL,
     ball: BallGeometry = _DEFAULT_BALL,
 ) -> RestartRetouchResolution:
-    """Retouch를 상대 team의 indirect free kick state로 변환한다."""
+    """Convert a retouch into an indirect free-kick state for the opposing team."""
 
     detected = detect_restart_retouch(
         pre_contact_state,
@@ -271,7 +274,7 @@ def detect_indirect_offence(
     source_restart_kind: jax.Array = RK_NONE,
     time_fraction: jax.Array = 1.0,
 ) -> RestartRetouchEvent:
-    """이미 판정된 technical offence를 state 변경 없는 event로 만든다."""
+    """Turn an already decided technical offence into an event without changing state."""
 
     count = state.players.position.shape[0]
     safe_offender = jnp.clip(offender, 0, count - 1)
@@ -306,7 +309,7 @@ def resolve_indirect_offence(
     goal: GoalGeometry = _DEFAULT_GOAL,
     ball: BallGeometry = _DEFAULT_BALL,
 ) -> RestartRetouchResolution:
-    """Technical offence event를 상대 indirect free kick으로 적용한다."""
+    """Apply a technical-offence event as an indirect free kick for the opponent."""
 
     event = detect_indirect_offence(
         state,

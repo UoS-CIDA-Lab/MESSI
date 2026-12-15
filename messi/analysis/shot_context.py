@@ -1,4 +1,4 @@
-"""이미 기록된 SHOOT의 host-only 공간·결과 진단. 정책 quality 추정이 아니다."""
+"""Host-only spatial and outcome diagnostics of already recorded SHOOTs. Not a policy-quality estimate."""
 
 from __future__ import annotations
 
@@ -17,22 +17,22 @@ SHOT_CONTEXT_SCHEMA = "messi.shot-context/1"
 
 
 def summarize_shot_context(rows, *, goal_line_x=52.5, live_ball_minutes=None):
-    """한 team의 causal SHOOT rows에서 raw near/GD를 별도로 요약한다.
+    """Summarize raw near/GD separately from one team's causal SHOOT rows.
 
-    좌표는 attack-normalized m, angle은 source에서 두 goalpost가 벌어지는
-    수평각 degree다. 거리/각도 bin은 왼쪽 닫힘·오른쪽 열림이며 마지막은
-    상한이 없다. Goalpost와 source가 같으면 angle만 unknown이다.
-    live_ball_minutes는 team 경기의 전체 live 노출(점유 시간 아님)이다.
-    None/0 노출은 rate=None이다. 미관측 source/direction은 near 모집단
-    제외가 아니라 classification_unknown으로 별도 보고한다.
+    Coordinates are attack-normalized metres; angle is the horizontal angle in degrees subtended
+    by the two goalposts at the source. Distance/angle bins are left-closed, right-open, and the
+    last bin is unbounded. When a goalpost coincides with the source only the angle is unknown.
+    live_ball_minutes is the team's total live exposure in the match (not possession time).
+    None/0 exposure gives rate=None. Unobserved source/direction is not excluded from the near
+    population but reported separately as classification_unknown.
     """
     goal_line_x = float(goal_line_x)
     if not math.isfinite(goal_line_x) or goal_line_x <= 0:
-        raise ValueError("goal_line_x는 finite 양수여야 한다")
+        raise ValueError("goal_line_x must be finite and positive")
     if live_ball_minutes is not None:
         live_ball_minutes = float(live_ball_minutes)
         if not math.isfinite(live_ball_minutes) or live_ball_minutes < 0:
-            raise ValueError("live_ball_minutes는 finite non-negative 값이어야 한다")
+            raise ValueError("live_ball_minutes must be a finite non-negative value")
     rows = tuple(rows)
     classified = []
     unknown = 0
@@ -44,7 +44,7 @@ def summarize_shot_context(rows, *, goal_line_x=52.5, live_ball_minutes=None):
             continue
         source, direction = np.asarray(source), np.asarray(direction)
         if source.ndim != 1 or direction.ndim != 1 or source.size < 2 or direction.size < 2:
-            raise ValueError("source/direction은 최소 2성분 vector여야 한다")
+            raise ValueError("source/direction must be vectors with at least 2 components")
         if not np.all(np.isfinite(source)) or not np.all(np.isfinite(direction)):
             unknown += 1
             continue

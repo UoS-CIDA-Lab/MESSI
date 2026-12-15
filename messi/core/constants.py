@@ -1,4 +1,4 @@
-"""환경 core가 공유하는 immutable scalar code."""
+"""Immutable scalar codes shared by the environment core."""
 
 TEAM_0 = 0
 TEAM_1 = 1
