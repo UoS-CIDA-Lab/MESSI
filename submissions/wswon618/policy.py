@@ -112,11 +112,13 @@ class Policy:
             self.aim_mu = jnp.asarray(z["shotaim/mu"]) if "shotaim/mu" in z.files else None
             self.aim_sd = jnp.asarray(z["shotaim/sd"]) if "shotaim/sd" in z.files else None
             self.aim_margin = float(z["shotaim/margin"]) if "shotaim/margin" in z.files else 0.0
+            self.min_shot = float(z["shotaim/min_shot"]) if "shotaim/min_shot" in z.files else -1e9
         self.gate_margin = float(os.environ.get("GATE_MARGIN", "0.0"))
         self.use_gate = bool(self.gate) and os.environ.get("USE_GATE", "1") == "1"
         self.use_rel = bool(self.rel) and os.environ.get("USE_RELEASE", "1") == "1"
         self.use_aim = bool(self.aim) and os.environ.get("USE_AIM", "1") == "1"
         self.aim_margin = float(os.environ.get("AIM_MARGIN", self.aim_margin))
+        self.min_shot = float(os.environ.get("MIN_SHOT", self.min_shot))
         self.release = make_release2(self.env)
         self.shot_aim = make_shot_aim(self.env)
         self._act = jax.jit(self._act_jax)
@@ -168,6 +170,17 @@ class Policy:
             hold = (intent == SHOT) & (q[:, 1] - q[:, 0] > self.gate_margin)
             alt = jnp.argmax(logits.at[:, SHOT].set(-1e9), -1).astype(jnp.int32)
             intent = jnp.where(hold, alt, intent)
+        if self.use_aim:  # learned shot filter: skip shots whose best learned execution value is below min_shot
+            mine = jnp.arange(2 * TEAM_SIZE) // TEAM_SIZE == team
+            poss = full.players.possessor[team * TEAM_SIZE] & mine
+            c0 = jnp.clip(jnp.argmax(poss) - team * TEAM_SIZE, 0, TEAM_SIZE - 1)
+            row0 = jax.tree_util.tree_map(lambda x: x[team * TEAM_SIZE + c0], full)
+            f0 = self.shot_aim(row0, team, roster.is_goalkeeper)["feats"]
+            x0 = jnp.concatenate([f0, jnp.zeros((f0.shape[0], 1), jnp.float32)], -1)
+            best0 = jnp.max(self._mlp(self.aim, (x0 - self.aim_mu) / self.aim_sd)[:, 0])
+            skip = full.ball.live[0] & jnp.any(poss) & (intent[c0] == SHOT) & (best0 < self.min_shot)
+            alt = jnp.argmax(logits[c0].at[SHOT].set(-1e9)).astype(jnp.int32)
+            intent = intent.at[c0].set(jnp.where(skip, alt, intent[c0]))
         controls = kick_controls(actor, kick_hidden(actor, features, h), intent, jnp.tanh(dense(actor["controls"], h)))
         is_gk = rows(roster.is_goalkeeper)
         intent, controls = route_keeper(actor, features, available, is_gk, intent, controls)
