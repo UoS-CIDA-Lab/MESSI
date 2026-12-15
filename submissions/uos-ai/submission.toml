@@ -1,0 +1,3 @@
+name = "CLM-distilled MAPPO"
+description = "Student of a CLM+MDN imitation policy (DAgger) fine-tuned by MAPPO with a start-state curriculum; rule goalkeeper"
+format = 2
