@@ -1,3 +1,3 @@
 name = "MESSI Forest"
-description = "JAX 11-player actor + DAgger keeper + learned release and shot-aim bandits + learned shot filter (0.12); no rule policy at decision time"
+description = "JAX 11-player actor + DAgger keeper + learned release and shot-aim bandits + learned shot filter (0.12) + AggreVaTe keeper; no rule policy at decision time"
 format = 2

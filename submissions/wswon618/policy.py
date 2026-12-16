@@ -26,6 +26,7 @@ from footballworld.environment.normalization import normalize_observation
 from footballworld.submission import from_numpy, to_numpy
 from footballworld.core.constants import RK_GK_HOLD
 from keeper_release2 import make_release2  # noqa: E402
+from keeper_save import NUM_SAVE, make_keeper_save  # noqa: E402
 from shot_aim import CAND_SPECIFIC, make_shot_aim  # noqa: E402
 
 from messi_networks import (  # noqa: E402  (same folder; the evaluator puts it on sys.path)
@@ -113,12 +114,20 @@ class Policy:
             self.aim_sd = jnp.asarray(z["shotaim/sd"]) if "shotaim/sd" in z.files else None
             self.aim_margin = float(z["shotaim/margin"]) if "shotaim/margin" in z.files else 0.0
             self.min_shot = float(z["shotaim/min_shot"]) if "shotaim/min_shot" in z.files else -1e9
+            self.ka = [(jnp.asarray(z[f"keeperagg/w{i}"]), jnp.asarray(z[f"keeperagg/b{i}"]))
+                       for i in range(4) if f"keeperagg/w{i}" in z.files]
+            self.ka_mu = jnp.asarray(z["keeperagg/mu"]) if "keeperagg/mu" in z.files else None
+            self.ka_sd = jnp.asarray(z["keeperagg/sd"]) if "keeperagg/sd" in z.files else None
+            self.ka_margin = float(z["keeperagg/margin"]) if "keeperagg/margin" in z.files else 0.0
         self.gate_margin = float(os.environ.get("GATE_MARGIN", "0.0"))
         self.use_gate = bool(self.gate) and os.environ.get("USE_GATE", "1") == "1"
         self.use_rel = bool(self.rel) and os.environ.get("USE_RELEASE", "1") == "1"
         self.use_aim = bool(self.aim) and os.environ.get("USE_AIM", "1") == "1"
         self.aim_margin = float(os.environ.get("AIM_MARGIN", self.aim_margin))
         self.min_shot = float(os.environ.get("MIN_SHOT", self.min_shot))
+        self.use_ka = bool(self.ka) and os.environ.get("USE_KEEPERAGG", "1") == "1"
+        self.ka_margin = float(os.environ.get("KEEPERAGG_MARGIN", self.ka_margin))
+        self.keeper_save = make_keeper_save(self.env)
         self.release = make_release2(self.env)
         self.shot_aim = make_shot_aim(self.env)
         self._act = jax.jit(self._act_jax)
@@ -220,6 +229,22 @@ class Policy:
             controls = controls.at[c, 2:4].set(jnp.where(do, cand["force"][j], controls[c, 2:4]))
             controls = controls.at[c, 4].set(jnp.where(do, cand["launch"][j], controls[c, 4]))
             controls = controls.at[c, 5:7].set(jnp.where(do, 0.0, controls[c, 5:7]))
+        if self.use_ka:  # AggreVaTe keeper: move target x catch request (CONTROL) while an opponent shot is on its way
+            kg = jnp.argmax(is_gk)
+            grow = jax.tree_util.tree_map(lambda x: x[team * TEAM_SIZE + kg], full)
+            sv = self.keeper_save(grow, team, full.ball.live[0])
+            f = sv["feats"]
+            c = jnp.arange(2 * NUM_SAVE)
+            xc = jnp.concatenate([f[c % NUM_SAVE], (c // NUM_SAVE)[:, None].astype(jnp.float32),
+                                  jnp.zeros((2 * NUM_SAVE, 1), jnp.float32)], -1)
+            xo = jnp.concatenate([f[0].at[jnp.asarray((7, 8, 9))].set(0.0), jnp.zeros((1,), jnp.float32),
+                                  jnp.ones((1,), jnp.float32)])
+            pc = jax.nn.sigmoid(self._mlp(self.ka, (xc - self.ka_mu) / self.ka_sd)[:, 0])  # P(goal against)
+            po = jax.nn.sigmoid(self._mlp(self.ka, (xo[None] - self.ka_mu) / self.ka_sd)[0, 0])
+            j = jnp.argmin(pc)
+            do = sv["shot"] & jnp.any(is_gk) & (pc[j] < po - self.ka_margin)
+            controls = controls.at[kg, 0:2].set(jnp.where(do, sv["move"][j % NUM_SAVE], controls[kg, 0:2]))
+            intent = intent.at[kg].set(jnp.where(do & (j // NUM_SAVE == 1), 1, intent[kg]))
         return IntentAction.from_array(intent, controls)
 
     def reset(self, team: int, observation: dict, roster: dict) -> None:
