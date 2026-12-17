@@ -1,0 +1,1 @@
+# footballworld(hw)와 그 의존성(jax, numpy)만 사용합니다.
