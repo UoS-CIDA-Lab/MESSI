@@ -1,0 +1,3 @@
+name = "1004rbals"
+description = "Attention actor (player tokens) trained by BC + PPO + self-play league with a MAPPO critic"
+format = 2
