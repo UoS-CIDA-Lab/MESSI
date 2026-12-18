@@ -1,0 +1,3 @@
+name = "CF2 V4b MAPPO-GNN RQ2"
+description = "Graph residual actor with pressure-pass steering and V4b guards"
+format = 2
