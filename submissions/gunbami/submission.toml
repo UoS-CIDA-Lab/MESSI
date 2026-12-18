@@ -1,0 +1,3 @@
+name = "gunebami"
+description = "11v11 MAPPO. Midfield/attack: actor with a built-in-rule NPC option (3 s, 3 s cooldown). Defence/GK: FTW-style population actor (BC -> DAgger -> self-play -> PBT)."
+format = 2
