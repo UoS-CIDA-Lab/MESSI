@@ -1,0 +1,3 @@
+name = "x13_b7m_50 league policy, deterministic"
+description = "PPO league policy (macro kick kinds + LSTM), trained against deterministic x_x9d and b2f, no kick error in training; mean move, no kick error; rule-policy keeper"
+format = 2
