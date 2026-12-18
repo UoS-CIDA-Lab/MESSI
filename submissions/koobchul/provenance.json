@@ -1,0 +1,13 @@
+{
+  "source": "project/eval_logs/k18_1152156/K2/seed_861000/checkpoint_final.pkl",
+  "source_sha256": "1cc85acce42f0bfdf206c6e58a54dbc659ca3b1844f9429372e129f10f922115",
+  "field_reward": "fine-grained",
+  "field_control_mode": "formation-control",
+  "weights": {
+    "def.pkl": "27b6c2bab63724a6f8beff2227fa891b100e46b728a2bc3eb1d53992fd7a9a6b",
+    "mid.pkl": "ba3f68a1a4a87170a3132c2d73452e4629ac845665e41b4caa8c46b35da1061e",
+    "fwd.pkl": "dd09968f392bbaa7d896953dc0f2216d637845c98aea32eacf82a5dfabad7c2e",
+    "gk.pkl": "18c09046e2be0bf28ab1d6325d930a486ead78ea8f56ee7b8f13f00130c7e4a0"
+  },
+  "policy_rng_seed": 10
+}
