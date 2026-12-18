@@ -1,0 +1,1 @@
+# No extra packages: the policy uses only footballworld (hw) and its jax/numpy.
