@@ -1,0 +1,3 @@
+name = "jw0112"
+description = "MAPPO-trained outfield intents (shared actor) on top of the built-in rule policy"
+format = 2
