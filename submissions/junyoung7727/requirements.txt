@@ -1,0 +1,1 @@
+# NumPy only (already installed with footballworld); the network runs in NumPy, no extra packages.

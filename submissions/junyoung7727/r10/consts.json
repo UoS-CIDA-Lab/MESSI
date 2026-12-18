@@ -1,0 +1,430 @@
+{
+ "stage": "S4",
+ "N": 22,
+ "n": 11,
+ "game_duration": 9000,
+ "control_fps": 15.0,
+ "field_half": [
+  52.5,
+  34.0
+ ],
+ "hx": 52.5,
+ "hy": 34.0,
+ "goal_w": 7.320000171661377,
+ "layout_scale": 63.0,
+ "bench_size": 0,
+ "possession_context_seconds": 5.0,
+ "obs_layout": {
+  "dim": null,
+  "row_validity": {},
+  "anchor": {
+   "start": 0,
+   "end": 4
+  },
+  "players": {
+   "start": 4,
+   "end": 598,
+   "count": 22,
+   "size": 27
+  },
+  "ball": {
+   "start": 598,
+   "end": 609
+  },
+  "context": {
+   "start": 609,
+   "end": 636
+  },
+  "bench": {
+   "start": 636,
+   "end": 636,
+   "size": 7
+  }
+ },
+ "player_features": {
+  "rel_pos": [
+   0,
+   2
+  ],
+  "rel_vel": [
+   2,
+   4
+  ],
+  "stamina_short": [
+   4,
+   5
+  ],
+  "stamina_long": [
+   5,
+   6
+  ],
+  "endurance_factor": [
+   6,
+   7
+  ],
+  "cooldown": [
+   7,
+   8
+  ],
+  "contact_lock": [
+   8,
+   9
+  ],
+  "aerial_recovery": [
+   9,
+   10
+  ],
+  "ctrl_lock": [
+   10,
+   11
+  ],
+  "yellow": [
+   11,
+   12
+  ],
+  "offside_latch": [
+   12,
+   13
+  ],
+  "role_pos": [
+   13,
+   15
+  ],
+  "role_gain": [
+   15,
+   16
+  ],
+  "formation_home": [
+   16,
+   18
+  ],
+  "layout_index": [
+   18,
+   19
+  ],
+  "status_code": [
+   19,
+   20
+  ],
+  "taker_mask": [
+   20,
+   21
+  ],
+  "team_relation": [
+   21,
+   22
+  ],
+  "vmax": [
+   22,
+   23
+  ],
+  "ball_ctrl": [
+   23,
+   24
+  ],
+  "reach_z": [
+   24,
+   25
+  ],
+  "head_z": [
+   25,
+   26
+  ],
+  "is_gk": [
+   26,
+   27
+  ]
+ },
+ "ctx_features": {
+  "restart_owner_relation": [
+   609,
+   610
+  ],
+  "restart_kind_code": [
+   610,
+   611
+  ],
+  "restart_steps": [
+   611,
+   612
+  ],
+  "restart_indirect": [
+   612,
+   613
+  ],
+  "departed_taker_mask": [
+   613,
+   614
+  ],
+  "pass_owner_relation": [
+   614,
+   615
+  ],
+  "offside_active": [
+   615,
+   616
+  ],
+  "time_left": [
+   616,
+   617
+  ],
+  "possession_steps": [
+   617,
+   618
+  ],
+  "previous_possession_relation": [
+   618,
+   619
+  ],
+  "last_touch_relation": [
+   619,
+   620
+  ],
+  "last_touch_code": [
+   620,
+   621
+  ],
+  "gk_handling_restricted_relation": [
+   621,
+   622
+  ],
+  "score_diff": [
+   622,
+   623
+  ],
+  "second_half_kickoff_ours": [
+   623,
+   624
+  ],
+  "subs_remaining_ours": [
+   624,
+   625
+  ],
+  "subs_remaining_theirs": [
+   625,
+   626
+  ],
+  "sub_windows_used_ours": [
+   626,
+   627
+  ],
+  "sub_windows_used_theirs": [
+   627,
+   628
+  ],
+  "sub_window_open_ours": [
+   628,
+   629
+  ],
+  "sub_window_open_theirs": [
+   629,
+   630
+  ],
+  "bench_available_ours": [
+   630,
+   631
+  ],
+  "bench_available_theirs": [
+   631,
+   632
+  ],
+  "bench_gk_available_ours": [
+   632,
+   633
+  ],
+  "bench_gk_available_theirs": [
+   633,
+   634
+  ],
+  "layout_hold_elapsed_ours": [
+   634,
+   635
+  ],
+  "layout_hold_elapsed_theirs": [
+   635,
+   636
+  ]
+ },
+ "anchor_features": {
+  "abs_pos": [
+   0,
+   2
+  ],
+  "abs_vel": [
+   2,
+   4
+  ]
+ },
+ "ball_features": {
+  "rel_pos": [
+   598,
+   600
+  ],
+  "abs_z": [
+   600,
+   601
+  ],
+  "rel_vel": [
+   601,
+   603
+  ],
+  "abs_vel_z": [
+   603,
+   604
+  ],
+  "abs_spin": [
+   604,
+   607
+  ],
+  "ball_alive": [
+   607,
+   608
+  ],
+  "possession_relation": [
+   608,
+   609
+  ]
+ },
+ "adapter": {
+  "base": 636,
+  "psize": 27,
+  "p0": 4,
+  "n": 22,
+  "status_col": 19,
+  "anchor": [
+   0,
+   4
+  ],
+  "ball": [
+   598,
+   609
+  ],
+  "ctx": [
+   609,
+   636
+  ]
+ },
+ "latch_col": 12,
+ "nk": 17,
+ "commit_t": 30,
+ "opt_steps": [
+  0,
+  0,
+  15,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  30,
+  45
+ ],
+ "drib_opt_s": [
+  1.0,
+  2.0,
+  3.0
+ ],
+ "pass_commit_s": 2.0,
+ "e_cfg": {
+  "norm_player_vel": 20.0,
+  "norm_ball_vel": 50.0,
+  "norm_ball_z": 20.0,
+  "norm_spin": 78.4000015258789,
+  "norm_body_z": 3.0,
+  "norm_score": 5.0,
+  "penalty_substeps": 12600.0,
+  "gk_hold_substeps": 720.0,
+  "restart_substeps": 16200.0,
+  "contact_lock_substeps": 6.0,
+  "aerial_attempt_lock_substeps": 45.0,
+  "ctrl_lock_substeps": 14.0,
+  "cooldown_substeps": 14.0,
+  "challenge_cooldown_extra": 76.0,
+  "possession_release_speed": 0.5,
+  "possession_release_radius": 5.0,
+  "setup_hold_substeps": 270.0,
+  "dribble_speed_max": 9.0,
+  "f2b_speed_max": 34.7599983215332,
+  "launch_max": 1.0,
+  "launch_down_ground": 0.20999999344348907,
+  "dt_phys": 0.011111111111111112
+ },
+ "km": {
+  "aim_gap": true,
+  "noise": true,
+  "sn_base": 0.07,
+  "sn_xg": 0.03,
+  "sn_press": 0.01,
+  "launch_span": 1.209999993443489,
+  "f2b_max": 34.7599983215332,
+  "drib_max": 9.0,
+  "hx": 52.5,
+  "goal_w": 7.320000171661377,
+  "loft_l": 0.6280991715385357,
+  "drive_l": 0.17355371453007926,
+  "shot_pow": 0.97,
+  "latch_mask": false
+ },
+ "cfg": {
+  "taker_free": true,
+  "opt_holder_only": true,
+  "mate_opt_mask": true,
+  "latch_mask": false,
+  "drib_steer": "goal",
+  "drib_kick_goal": true,
+  "obs_offside": true,
+  "flag_kick_wide": true,
+  "action": "macro_cmove",
+  "lstm": 256,
+  "id_dim": 11,
+  "gk_light": true,
+  "rule_gk": true
+ },
+ "ext": [
+  52.5,
+  34.0
+ ],
+ "pen_hw": 20.15999984741211,
+ "pen_len": 16.5,
+ "squad_at_reset": {
+  "subs_remaining": [
+   1.0,
+   1.0
+  ],
+  "sub_windows_used": [
+   0.0,
+   0.0
+  ],
+  "sub_window_open": [
+   0.0,
+   0.0
+  ],
+  "bench_available": [
+   0.0,
+   0.0
+  ],
+  "bench_gk_available": [
+   0.0,
+   0.0
+  ],
+  "layout_hold_elapsed": [
+   0.0,
+   0.0
+  ]
+ },
+ "layout_index_at_reset": [
+  0,
+  0
+ ],
+ "tokens_wide_cols": [
+  12,
+  27
+ ]
+}
