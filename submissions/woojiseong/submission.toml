@@ -1,0 +1,3 @@
+name = "Compact Soccor"
+description = "Compact Set Transformer trained with Rule demonstrations, DAgger and goal-reward MAPPO. Rule goalkeeper."
+format = 2
