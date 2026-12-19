@@ -153,6 +153,9 @@ class FlowPolicyConfig:
     zonal_replaces_marking: bool = False
     zonal_replaces_cover: bool = False
     block_line_behind_ball_m: float = 24.0
+    # Per plan (BALANCE, GEGENPRESSING, POSSESSION, TIKI_TAKA) in place of block_line_behind_ball_m; a smaller
+    # value holds a higher line. None = block_line_behind_ball_m for every plan.
+    block_line_plan_behind_ball_m: tuple[float, float, float, float] | None = (20.0, 24.0, 24.0, 20.0)
     block_line_min_x: float = -42.0
     block_line_max_x: float = 0.0
     block_depth_m: float = 30.0
@@ -200,6 +203,10 @@ class FlowPolicyConfig:
                      "lane_prior_m", "block_depth_m", "behind_base_m"):
             if not getattr(self, name) > 0.0:
                 raise ValueError(f"{name} must be positive")
+        if self.block_line_plan_behind_ball_m is not None:
+            values = self.block_line_plan_behind_ball_m
+            if not isinstance(values, tuple) or len(values) != 4 or not all(0.0 < v < float("inf") for v in values):
+                raise ValueError("block_line_plan_behind_ball_m must be None or a tuple of 4 finite positive values")
         if self.line_retreat_mps is not None and not self.line_retreat_mps > 0.0:
             raise ValueError("line_retreat_mps must be positive or None")
         if self.attack_cruise_mps is not None and not self.attack_cruise_mps > 0.0:

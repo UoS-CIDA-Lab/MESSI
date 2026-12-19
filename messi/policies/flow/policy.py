@@ -43,6 +43,7 @@ from messi.core.timebase import DEFAULT_TIMEBASE
 from messi.policies.flow.config import DEFAULT_FLOW_POLICY_CONFIG, SPACE_OFFSETS, FlowPolicyConfig
 from messi.policies.flow.onball import REASON_ESCAPE, REASON_RISKY, REASON_RUNNER, apply_onball, onball_choice
 from messi.policies.flow.engine.rule_based import MOVE_ROLE_NAMES, observe_policy, rule_policy_with_diagnostics
+from messi.policies.flow.engine.rule_config import _normalize_rule_tactical_plan
 
 _ROLE = {name: index for index, name in enumerate(MOVE_ROLE_NAMES)}
 # Box and through runs stay with the rule policy (timed with its pass choice).
@@ -347,7 +348,11 @@ def flow_policy(state, roster, tactical_plan, key, *, flow_team=None,
     attack_free = attack_free | holder_i | runner_i
 
     # ------------------------------------------------------------------ defending zonal block
-    line_x = jnp.clip(ball[:, 0] - config.block_line_behind_ball_m, config.block_line_min_x,
+    behind_ball = config.block_line_behind_ball_m
+    if config.block_line_plan_behind_ball_m is not None:
+        plans = _normalize_rule_tactical_plan(tactical_plan)
+        behind_ball = jnp.asarray(config.block_line_plan_behind_ball_m, jnp.float32)[plans[team]]
+    line_x = jnp.clip(ball[:, 0] - behind_ball, config.block_line_min_x,
                       config.block_line_max_x)
     outfield = scene.valid & (~is_goalkeeper)
     same_team = team[:, None] == team[None, :]

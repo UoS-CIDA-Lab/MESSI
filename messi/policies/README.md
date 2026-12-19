@@ -9,6 +9,7 @@ The built-in policy is **flow** (`messi.policies.flow`, exported as `messi.flow_
 - **Base decisions** come from the policy's rule engine (`messi.policies.flow.engine`): observation (`observe_policy`), on-ball choices, restarts, goalkeeper, chase and press.
 - **Flow layer** (`flow/policy.py`) replaces in open play the attacking team's free off-ball movement (space-seeking spots held in memory, a depth holder and timed runs), the defending team's shape and cover movement (a compact zonal block), the carrier's release after an unpressed reception (a short settle), and some on-ball choices (`flow/onball.py`: escape pressure, avoid risky passes, find the runner). A stamina budget paces the movement.
 - **Tactical plans**: `tactical_plan` is an `int32[2]` array with one `RuleTacticalPlan` per team, built with `make_rule_tactical_plan(team_0, team_1)`. The plans are `BALANCE` (default), `GEGENPRESSING`, `POSSESSION` and `TIKI_TAKA`; `RULE_TACTICAL_PLAN_SPECS` describes each.
+- **Defending line**: the zonal block holds its line 24 m behind the ball, 20 m for `BALANCE` and `TIKI_TAKA` (`FlowPolicyConfig.block_line_plan_behind_ball_m`).
 - `flow_team`: `None` (the default) plays flow for both teams. A team index plays flow for that team and the engine's plain rule decisions for the other.
 - The rule engine predicts its own contacts with the tighter `envelope="legacy"` intent mask (see the [environment guide](../environment/README.md)).
 
